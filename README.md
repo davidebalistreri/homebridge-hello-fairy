@@ -74,6 +74,14 @@ Each light becomes a HomeKit accessory identified by its address; the address is
 only in the local configuration and accessory cache. The 0.1 single-light fields
 (`id`, `address`, `brightnessEnabled`) are still accepted and keep their accessory.
 
+### Child bridge (recommended)
+
+Run the plugin as a Homebridge child bridge: in Homebridge UI open Plugins ->
+Hello Fairy -> Bridge Settings and enable the child bridge. A change to this
+plugin's config then restarts only its child bridge instead of all of Homebridge.
+The child bridge appears as a separate bridge to add in the Home app, and the
+lights move to it, so re-check any automations and scenes that use them.
+
 ### Names
 
 By default the accessory name is the name advertised by the controller (BlueZ

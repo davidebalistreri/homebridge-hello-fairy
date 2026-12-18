@@ -1125,3 +1125,21 @@ test('platform shutdown closes the injected transport when supported', async () 
   await harness.platform.close();
   assert.equal(harness.transport.calls.filter((call) => call.method === 'close').length, 1);
 });
+
+test('platform shutdown aborts an in-flight discovery scan', async () => {
+  let scanSignal = null;
+  const harness = createHarness({
+    createScanner: () => ({
+      scan: (options) => {
+        scanSignal = options.signal;
+        return new Promise(() => {});
+      },
+    }),
+  });
+  void harness.platform.discover();
+  assert.ok(scanSignal, 'scan receives an abort signal');
+  assert.equal(scanSignal.aborted, false);
+  harness.api.emit('shutdown');
+  await harness.platform.close();
+  assert.equal(scanSignal.aborted, true);
+});
