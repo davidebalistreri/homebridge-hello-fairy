@@ -38,37 +38,47 @@ Only after those checks, mount the proxy socket directory read-only into the LXC
 and configure this plugin's `busAddress` as `unix:path=<mounted-socket>`. The
 plugin does not change the system bus address for other Homebridge plugins.
 
-## Minimal proxy policy
+## Proxy policy
 
-`xdg-dbus-proxy --filter --talk=org.bluez` permits calls to all BlueZ objects;
-it is not a device-specific policy. A narrower proxy must allow only these calls:
+`xdg-dbus-proxy --filter --talk=org.bluez` permits every BlueZ method, including
+adapter power, pairing and device removal; do not use it for Homebridge. List the
+calls the plugin needs instead:
 
 - `org.freedesktop.DBus.ObjectManager.GetManagedObjects` and
   `org.freedesktop.DBus.Introspectable.Introspect` at `/`.
 - Introspection, `Adapter1.SetDiscoveryFilter`, `StartDiscovery`, and
   `StopDiscovery` at the selected adapter path.
-- Introspection, `Device1.Connect`, and `Device1.Disconnect` at the selected
-  controller's Device1 path.
+- Introspection, `Device1.Connect`, and `Device1.Disconnect` at device paths.
 - Introspection and `GattCharacteristic1.StartNotify`, `StopNotify`, and
-  `WriteValue` below that device path.
-- `PropertiesChanged` broadcasts for that device and its descendants, plus the
+  `WriteValue` below device paths.
+- `PropertiesChanged` broadcasts for device paths and their descendants, plus the
   standard D-Bus name-owner and match operations needed by the client library.
 
-Use `xdg-dbus-proxy` `--call` and `--broadcast` path rules, without a broad
-`--talk=org.bluez`. `GetManagedObjects` can still reveal metadata for other BlueZ
-devices, and discovery uses the shared radio. These filters reduce access; they do
-not isolate the physical adapter. Confirm that a call outside the selected paths
-is rejected and that existing Bluetooth services remain healthy.
+There are two ways to scope the device paths:
 
-For review, the following is an example of the BlueZ part of a proxy policy. Replace
-the placeholder paths locally. The GATT rules cover only descendants of the chosen
-device, but include all characteristics on that device; use exact characteristic
-paths instead if they are stable. This example has not been validated against every
-BlueZ version or proxy deployment and does not set up the socket permissions.
+- **Listed lights only** (`discovery: "off"` or `"allowlist"`): use each light's
+  exact `dev_XX_XX_XX_XX_XX_XX` path. The proxy then rejects connections to any other
+  device, whatever the plugin is configured to do. Add a light to the proxy before
+  adding it to the plugin.
+- **Discovery** (`discovery: "all"`): new lights have unknown paths, so device rules
+  must use `$ADAPTER_PATH/*`. The proxy then allows connecting to and writing to
+  *any* BLE device seen by the adapter, including devices used by other services;
+  only the plugin's own checks (Hello Fairy name, device list) restrict it. Accept
+  this only if the Homebridge host is trusted.
+
+`GetManagedObjects` always reveals metadata of all BlueZ devices, and discovery uses
+the shared radio. These filters reduce access; they do not isolate the physical
+adapter. Confirm that a call outside the allowed rules is rejected and that existing
+Bluetooth services remain healthy.
+
+Example for discovery; for listed lights only, set `DEVICES` to one exact device path
+and repeat the device rules for each light. This example has not been validated
+against every BlueZ version or proxy deployment and does not set up the socket
+permissions.
 
 ```sh
 ADAPTER_PATH=/org/bluez/hci0
-DEVICE_PATH="$ADAPTER_PATH/dev_00_00_00_00_00_00"
+DEVICES="$ADAPTER_PATH/*"
 PROXY_SOCKET=/run/hello-fairy-proxy/bus
 
 xdg-dbus-proxy unix:path=/run/dbus/system_bus_socket "$PROXY_SOCKET" --filter \
@@ -82,16 +92,16 @@ xdg-dbus-proxy unix:path=/run/dbus/system_bus_socket "$PROXY_SOCKET" --filter \
   --call="org.bluez=org.bluez.Adapter1.SetDiscoveryFilter@$ADAPTER_PATH" \
   --call="org.bluez=org.bluez.Adapter1.StartDiscovery@$ADAPTER_PATH" \
   --call="org.bluez=org.bluez.Adapter1.StopDiscovery@$ADAPTER_PATH" \
-  --call="org.bluez=org.freedesktop.DBus.Introspectable.Introspect@$DEVICE_PATH" \
-  --call="org.bluez=org.freedesktop.DBus.Introspectable.Introspect@$DEVICE_PATH/*" \
-  --call="org.bluez=org.bluez.Device1.Connect@$DEVICE_PATH" \
-  --call="org.bluez=org.bluez.Device1.Disconnect@$DEVICE_PATH" \
-  --call="org.bluez=org.bluez.GattCharacteristic1.WriteValue@$DEVICE_PATH/*" \
-  --call="org.bluez=org.bluez.GattCharacteristic1.StartNotify@$DEVICE_PATH/*" \
-  --call="org.bluez=org.bluez.GattCharacteristic1.StopNotify@$DEVICE_PATH/*" \
-  --broadcast="org.bluez=org.freedesktop.DBus.Properties.PropertiesChanged@$DEVICE_PATH" \
-  --broadcast="org.bluez=org.freedesktop.DBus.Properties.PropertiesChanged@$DEVICE_PATH/*"
+  --call="org.bluez=org.freedesktop.DBus.Introspectable.Introspect@$DEVICES" \
+  --call="org.bluez=org.bluez.Device1.Connect@$DEVICES" \
+  --call="org.bluez=org.bluez.Device1.Disconnect@$DEVICES" \
+  --call="org.bluez=org.bluez.GattCharacteristic1.WriteValue@$DEVICES" \
+  --call="org.bluez=org.bluez.GattCharacteristic1.StartNotify@$DEVICES" \
+  --call="org.bluez=org.bluez.GattCharacteristic1.StopNotify@$DEVICES" \
+  --broadcast="org.bluez=org.freedesktop.DBus.Properties.PropertiesChanged@$DEVICES"
 ```
+
+In xdg-dbus-proxy a path ending in `/*` matches that path and its descendants.
 
 ## Troubleshooting
 

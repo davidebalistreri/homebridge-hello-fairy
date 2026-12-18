@@ -7,11 +7,15 @@ const { join } = require('node:path');
 const { HAP_OPERATION_TIMEOUT_MS, sanitizeName } = require('../lib/accessory');
 const register = require('../index');
 const { validatePlatformConfig } = require('../lib/platform');
+
+const OTHER_ADDRESS = '11:22:33:44:55:66';
+const THIRD_ADDRESS = '77:88:99:AA:00:11';
 const {
   C,
   FakePlatformAccessory,
   TEST_ADDRESS,
   createApi,
+  createFakeScanner,
   createHarness,
   createTransport,
   lightSnapshot,
@@ -170,19 +174,177 @@ test('config validates BLE identity and defaults brightness to disabled', () => 
   const config = validatePlatformConfig({
     enabled: true,
     id: 'stairs-main',
-    name: 'Stairs',
     address: TEST_ADDRESS.toLowerCase(),
   });
-  assert.equal(config.brightnessEnabled, false);
-  assert.equal(config.address, TEST_ADDRESS.toLowerCase());
+  assert.deepEqual(config.devices, [{
+    id: 'stairs-main', address: TEST_ADDRESS, enabled: true, brightnessEnabled: false,
+  }]);
+  assert.equal(config.discovery, 'all');
+  assert.equal(config.discoveryIntervalMinutes, 0);
+  assert.equal(config.minRssi, null);
   assert.equal(config.busAddress, undefined);
   assert.equal(config.adapter, undefined);
 
-  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'bad/id', name: 'Lamp', address: TEST_ADDRESS }));
-  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', name: 'Lamp', address: 'not-a-mac' }));
-  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', name: 'Lamp', address: TEST_ADDRESS, brightnessEnabled: 'yes' }));
-  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', name: 'Lamp', address: TEST_ADDRESS, busAddress: 'tcp:host=localhost' }));
-  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', name: 'Lamp', address: TEST_ADDRESS, adapter: 'hci' }));
+  const listed = validatePlatformConfig({
+    enabled: true,
+    discovery: 'allowlist',
+    devices: [{ address: TEST_ADDRESS.toLowerCase(), brightnessEnabled: true }, { address: OTHER_ADDRESS, enabled: false }],
+  });
+  assert.deepEqual(listed.devices, [
+    { id: 'ble-aabbccddeeff', address: TEST_ADDRESS, enabled: true, brightnessEnabled: true },
+    { id: 'ble-112233445566', address: OTHER_ADDRESS, enabled: false, brightnessEnabled: false },
+  ]);
+
+  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'bad/id', address: TEST_ADDRESS }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', address: 'not-a-mac' }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', address: TEST_ADDRESS, brightnessEnabled: 'yes' }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', address: TEST_ADDRESS, busAddress: 'tcp:host=localhost' }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', address: TEST_ADDRESS, adapter: 'hci' }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, discovery: 'everything' }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, discoveryIntervalMinutes: -1 }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, minRssi: 10 }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, devices: [{ address: 'nope' }] }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, devices: [{ address: OTHER_ADDRESS, enabled: 'no' }] }));
+  assert.throws(() => validatePlatformConfig({
+    enabled: true, devices: [{ address: OTHER_ADDRESS }, { address: OTHER_ADDRESS.toLowerCase() }],
+  }));
+});
+
+function discoveryHarness({ config = {}, scanResults = [], restored = [] } = {}) {
+  const api = createApi();
+  register(api);
+  const transports = [];
+  const scanner = createFakeScanner(scanResults);
+  const info = [];
+  const log = Object.assign(() => {}, { info: (message) => info.push(message), warn() {}, error() {} });
+  const platform = new api.registered[2](
+    log,
+    { enabled: true, ...config },
+    api,
+    {
+      createTransport: (transportConfig) => {
+        const transport = createTransport(lightSnapshot({ id: transportConfig.id }));
+        transport.config = transportConfig;
+        transports.push(transport);
+        return transport;
+      },
+      createScanner: () => scanner,
+    },
+  );
+  for (const accessory of restored) platform.configureAccessory(accessory);
+  api.emit('didFinishLaunching');
+  return { api, info, platform, scanner, transports };
+}
+
+test('discovery publishes every Hello Fairy found with its advertised name, without connecting', async () => {
+  const { api, platform, scanner, transports } = discoveryHarness({
+    scanResults: [{ address: OTHER_ADDRESS, name: 'Hello Fairy-5566', rssi: -60 }],
+  });
+  await platform.ready;
+
+  assert.equal(scanner.calls.length, 1);
+  assert.equal(api.registeredAccessories.length, 1);
+  const [accessory] = api.registeredAccessories;
+  assert.equal(accessory.UUID, 'uuid:homebridge-hello-fairy:ble-112233445566');
+  assert.equal(accessory.displayName, 'Hello Fairy-5566');
+  assert.deepEqual(accessory.context.helloFairy, {
+    plugin: 'homebridge-hello-fairy',
+    id: 'ble-112233445566',
+    address: OTHER_ADDRESS,
+    discovered: true,
+    deviceName: 'Hello Fairy-5566',
+  });
+  assert.equal(transports.length, 1);
+  assert.equal(transports[0].config.brightnessEnabled, false);
+  assert.deepEqual(transports[0].calls.filter((call) => call.method !== 'getLight'), []);
+
+  await platform.discover();
+  assert.equal(api.registeredAccessories.length, 1, 'a known light is not added twice');
+});
+
+test('a disabled device is never published and is removed from the cache', async () => {
+  const cached = new FakePlatformAccessory('Old', 'uuid:homebridge-hello-fairy:ble-112233445566');
+  cached.context.helloFairy = {
+    plugin: 'homebridge-hello-fairy', id: 'ble-112233445566', address: OTHER_ADDRESS, discovered: true,
+  };
+  const { api, platform } = discoveryHarness({
+    config: { devices: [{ address: OTHER_ADDRESS, enabled: false }] },
+    scanResults: [{ address: OTHER_ADDRESS, name: 'Hello Fairy-5566', rssi: -40 }],
+    restored: [cached],
+  });
+  await platform.ready;
+
+  assert.deepEqual(api.unregisteredAccessories, [cached]);
+  assert.deepEqual(api.registeredAccessories, []);
+});
+
+test('allowlist mode publishes only listed devices and reports the others once', async () => {
+  const { api, info, platform } = discoveryHarness({
+    config: { discovery: 'allowlist', devices: [{ address: TEST_ADDRESS }] },
+    scanResults: [
+      { address: TEST_ADDRESS, name: 'Hello Fairy-EEFF', rssi: -70 },
+      { address: OTHER_ADDRESS, name: 'Hello Fairy-5566', rssi: -40 },
+    ],
+  });
+  await platform.ready;
+  await platform.discover();
+
+  assert.deepEqual(api.registeredAccessories.map((accessory) => accessory.displayName), ['Hello Fairy-EEFF']);
+  assert.equal(info.filter((line) => line.includes(OTHER_ADDRESS)).length, 1);
+});
+
+test('minRssi ignores weak discovered lights but never configured ones', async () => {
+  const { api, platform } = discoveryHarness({
+    config: { minRssi: -75, devices: [{ address: TEST_ADDRESS }] },
+    scanResults: [
+      { address: TEST_ADDRESS, name: 'Hello Fairy-EEFF', rssi: -90 },
+      { address: OTHER_ADDRESS, name: 'Hello Fairy-5566', rssi: -80 },
+      { address: THIRD_ADDRESS, name: 'Hello Fairy-9900', rssi: null },
+    ],
+  });
+  await platform.ready;
+
+  assert.deepEqual(api.registeredAccessories.map((accessory) => accessory.context.helloFairy.address), [TEST_ADDRESS]);
+});
+
+test('a light found earlier is restored from the cache before scanning; discovery off drops it', async () => {
+  const cachedAccessory = () => {
+    const accessory = new FakePlatformAccessory('Hello Fairy-5566', 'uuid:homebridge-hello-fairy:ble-112233445566');
+    accessory.context.helloFairy = {
+      plugin: 'homebridge-hello-fairy', id: 'ble-112233445566', address: OTHER_ADDRESS, discovered: true,
+    };
+    return accessory;
+  };
+  const restored = discoveryHarness({ restored: [cachedAccessory()] });
+  assert.equal(restored.platform.handlers.size, 1);
+  assert.equal(restored.api.updatedAccessories.length, 1);
+  await restored.platform.ready;
+  assert.deepEqual(restored.api.unregisteredAccessories, []);
+
+  const off = discoveryHarness({ config: { discovery: 'off' }, restored: [cachedAccessory()] });
+  await off.platform.ready;
+  assert.equal(off.scanner.calls.length, 0);
+  assert.equal(off.api.unregisteredAccessories.length, 1);
+});
+
+test('a failed scan is logged and keeps configured lights', async () => {
+  const api = createApi();
+  register(api);
+  const warnings = [];
+  const platform = new api.registered[2](
+    Object.assign(() => {}, { warn: (message) => warnings.push(message), info() {} }),
+    { enabled: true, devices: [{ address: TEST_ADDRESS }] },
+    api,
+    {
+      createTransport: () => createTransport(lightSnapshot({ id: 'ble-aabbccddeeff' })),
+      createScanner: () => ({ scan: async () => { throw new Error('adapter unavailable'); } }),
+    },
+  );
+  api.emit('didFinishLaunching');
+  await platform.ready;
+
+  assert.equal(api.registeredAccessories.length, 1);
+  assert.match(warnings[0], /discovery failed: adapter unavailable/);
 });
 
 test('startup reads the transport cache without issuing an ON or other command', async () => {

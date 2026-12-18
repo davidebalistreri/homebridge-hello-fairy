@@ -2,7 +2,7 @@
   "pluginAlias": "HelloFairy",
   "pluginType": "platform",
   "singular": true,
-  "headerDisplay": "Configure one compatible Hello Fairy BLE light. The accessory name is read from the device. Brightness is opt-in and should only be enabled for a verified preset profile.",
+  "headerDisplay": "Compatible Hello Fairy BLE lights are found automatically and named after the device. Use the device list to disable a light or, in allowlist mode, to choose which lights are used. Brightness is opt-in per light and should only be enabled for a verified preset profile.",
   "schema": {
     "type": "object",
     "properties": {
@@ -15,26 +15,74 @@
       },
       "enabled": {
         "type": "boolean",
-        "title": "Enable accessory",
+        "title": "Enable plugin",
         "default": false
       },
-      "id": {
+      "discovery": {
         "type": "string",
-        "title": "Stable logical ID",
-        "pattern": "^[A-Za-z0-9._-]{1,64}$",
-        "required": true,
-        "description": "Keep this unchanged when renaming, or HomeKit will see a new accessory."
+        "title": "Discovery",
+        "default": "all",
+        "oneOf": [
+          {
+            "title": "Add every Hello Fairy light found",
+            "enum": [
+              "all"
+            ]
+          },
+          {
+            "title": "Only lights in the device list (allowlist)",
+            "enum": [
+              "allowlist"
+            ]
+          },
+          {
+            "title": "Off: only lights in the device list, no scanning",
+            "enum": [
+              "off"
+            ]
+          }
+        ]
       },
-      "address": {
-        "type": "string",
-        "title": "BLE address",
-        "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$",
-        "required": true
+      "discoveryIntervalMinutes": {
+        "type": "integer",
+        "title": "Scan again every (minutes)",
+        "description": "0 scans only at startup. Scanning shares the Bluetooth radio with other services.",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 1440
       },
-      "brightnessEnabled": {
-        "type": "boolean",
-        "title": "Enable preset brightness",
-        "default": false
+      "minRssi": {
+        "type": "integer",
+        "title": "Minimum signal for new lights (dBm)",
+        "description": "Optional. Lights found with a weaker signal are ignored, e.g. -75 to skip a neighbour's lights. Listed lights are never filtered.",
+        "minimum": -120,
+        "maximum": 0
+      },
+      "devices": {
+        "type": "array",
+        "title": "Devices",
+        "description": "Lights with explicit settings. Disable a light to block it.",
+        "items": {
+          "type": "object",
+          "properties": {
+            "address": {
+              "type": "string",
+              "title": "BLE address",
+              "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$",
+              "required": true
+            },
+            "enabled": {
+              "type": "boolean",
+              "title": "Enabled",
+              "default": true
+            },
+            "brightnessEnabled": {
+              "type": "boolean",
+              "title": "Enable preset brightness",
+              "default": false
+            }
+          }
+        }
       },
       "busAddress": {
         "type": "string",
@@ -47,5 +95,21 @@
         "pattern": "^(hci[0-9]+|/org/bluez/hci[0-9]+)$"
       }
     }
-  }
+  },
+  "layout": [
+    "enabled",
+    "discovery",
+    "devices",
+    {
+      "type": "fieldset",
+      "title": "Advanced",
+      "expandable": true,
+      "items": [
+        "discoveryIntervalMinutes",
+        "minRssi",
+        "busAddress",
+        "adapter"
+      ]
+    }
+  ]
 }

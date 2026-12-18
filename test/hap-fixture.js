@@ -191,6 +191,8 @@ function createHarness({
   restored = [],
   now = Date.now,
   hapTimeoutMs,
+  scanResults = [],
+  createScanner,
 } = {}) {
   const api = createApi();
   register(api);
@@ -208,7 +210,12 @@ function createHarness({
       ...config,
     },
     api,
-    { createTransport: create, now, hapTimeoutMs },
+    {
+      createTransport: create,
+      createScanner: createScanner || (() => createFakeScanner(scanResults)),
+      now,
+      hapTimeoutMs,
+    },
   );
   for (const accessory of restored) platform.configureAccessory(accessory);
   api.emit('didFinishLaunching');
@@ -217,6 +224,18 @@ function createHarness({
   const accessory = platform.cachedAccessories.get(uuid) || null;
   const handler = platform.handlers.get(uuid) || null;
   return { accessory, api, factoryCalls, handler, platform, transport };
+}
+
+function createFakeScanner(results = []) {
+  const scanner = {
+    calls: [],
+    results,
+    async scan(options) {
+      scanner.calls.push(options);
+      return clone(scanner.results);
+    },
+  };
+  return scanner;
 }
 
 function clone(value) {
@@ -228,6 +247,7 @@ module.exports = {
   TEST_ADDRESS,
   FakePlatformAccessory,
   createApi,
+  createFakeScanner,
   createHarness,
   createTransport,
   lightSnapshot,
