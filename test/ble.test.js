@@ -628,8 +628,8 @@ test('BLE timing defaults keep a slow link usable', async () => {
     address: ADDRESS,
     brightnessEnabled: false,
   });
-  assert.equal(transport.config.connectTimeoutMs, 7000);
-  assert.equal(transport.config.operationTimeoutMs, 9000);
+  assert.equal(transport.config.connectTimeoutMs, 12000);
+  assert.equal(transport.config.operationTimeoutMs, 25000);
   assert.equal(transport.config.idleDisconnectMs, 60000);
   assert.equal(transport.config.releaseWaitMs, 3000);
   await transport.close();

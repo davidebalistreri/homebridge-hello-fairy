@@ -457,12 +457,62 @@ test('a refresh interval of zero never reconnects for a known state', async () =
   assert.equal(transport.calls.filter((call) => call.method === 'refresh').length, 0);
 });
 
-test('On writes are FIFO, verified from returned snapshots, and never retried', async () => {
+// Resolves once the background delivery (including retries) has finished.
+async function settle(handler) {
+  do {
+    await handler.operationQueue;
+    await new Promise((resolve) => setImmediate(resolve));
+  } while (handler.delivering);
+}
+
+function warnLog() {
+  const warnings = [];
+  const log = () => {};
+  log.warn = (message) => warnings.push(message);
+  log.info = () => {};
+  return { log, warnings };
+}
+
+const commandsOf = (transport) => transport.calls
+  .filter((call) => call.method === 'command').map((call) => call.command);
+
+test('setters answer at once, show the value and deliver it in the background', async () => {
+  let releaseCommand;
+  const gate = new Promise((resolve) => { releaseCommand = resolve; });
+  const transport = createTransport(lightSnapshot(), {
+    command: async (command, current, setCurrent) => {
+      await gate;
+      const next = { ...current, on: command.on, observed_at: new Date().toISOString() };
+      setCurrent(next);
+      return next;
+    },
+  });
+  const harness = createHarness({ transport });
+  await harness.handler.ready;
+  const characteristic = harness.handler.service.characteristics.get(C.On);
+
+  assert.equal(await characteristic.setter(false), undefined);
+  assert.equal(harness.handler.service.values.get(C.On), false);
+  assert.equal(characteristic.getter(), false, 'reads show the requested value while pending');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(commandsOf(transport), [{ on: false }]);
+
+  releaseCommand();
+  await settle(harness.handler);
+  assert.equal(harness.handler.service.values.get(C.On), false);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), true);
+  assert.equal(harness.handler.delivering, false);
+});
+
+test('commands sent while one is in flight coalesce to the latest target', async () => {
   let releaseFirst;
   const firstCommand = new Promise((resolve) => { releaseFirst = resolve; });
   const transport = createTransport(lightSnapshot(), {
     command: async (command, current, setCurrent) => {
-      if (command.on === false) await firstCommand;
+      if (command.on === false && !releaseFirst.done) {
+        releaseFirst.done = true;
+        await firstCommand;
+      }
       const next = { ...current, on: command.on, observed_at: new Date().toISOString() };
       setCurrent(next);
       return next;
@@ -471,151 +521,229 @@ test('On writes are FIFO, verified from returned snapshots, and never retried', 
   const harness = createHarness({ transport });
   await harness.handler.ready;
   const setter = harness.handler.service.characteristics.get(C.On).setter;
-  const off = setter(false);
-  const on = setter(true);
+
+  setter(false);
   await new Promise((resolve) => setImmediate(resolve));
-
-  assert.deepEqual(
-    transport.calls.filter((call) => call.method === 'command').map((call) => call.command),
-    [{ on: false }],
-  );
-  releaseFirst();
-  await Promise.all([off, on]);
-  assert.deepEqual(
-    transport.calls.filter((call) => call.method === 'command').map((call) => call.command),
-    [{ on: false }, { on: true }],
-  );
-});
-
-test('HAP deadline aborts queued work and prevents a late write', async () => {
-  let signalAtFirstCommand;
-  let reportFirstStarted;
-  const firstStarted = new Promise((resolve) => { reportFirstStarted = resolve; });
-  let releaseFirst;
-  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
-  const writes = [];
-  const transport = createTransport(lightSnapshot(), {
-    command: async (command, current, setCurrent, { signal }) => {
-      if (command.on === false) {
-        signalAtFirstCommand = signal;
-        reportFirstStarted();
-        await firstGate;
-      }
-      if (signal.aborted) throw signal.reason || new Error('cancelled before GATT write');
-      writes.push(command);
-      const next = { ...current, on: command.on, observed_at: new Date().toISOString() };
-      setCurrent(next);
-      return next;
-    },
-  });
-  const harness = createHarness({ transport, hapTimeoutMs: 20 });
-  await harness.handler.ready;
-
-  const setter = harness.handler.service.characteristics.get(C.On).setter;
-  const first = setter(false);
-  await firstStarted;
-  const queued = setter(true);
-  await Promise.all([
-    assert.rejects(first),
-    assert.rejects(queued),
-  ]);
-  assert.equal(signalAtFirstCommand.aborted, true);
-  assert.equal(harness.handler.service.values.get(C.StatusActive), false);
-  assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.GENERAL_FAULT);
+  setter(true);
+  setter(false);
+  setter(true);
+  setter(false);
+  assert.equal(harness.handler.service.values.get(C.On), false);
 
   releaseFirst();
-  await harness.handler.operationQueue;
-  assert.deepEqual(writes, []);
-  assert.deepEqual(
-    transport.calls.filter((call) => call.method === 'command').map((call) => call.command),
-    [{ on: false }],
-  );
+  await settle(harness.handler);
+  assert.deepEqual(commandsOf(transport), [{ on: false }, { on: false }]);
+  assert.equal(harness.handler.service.values.get(C.On), false);
 });
 
-test('uncertain command error is faulted without retrying or reading back', async () => {
+test('a failure that cannot have moved the light is retried a limited number of times', async () => {
+  let failures = 2;
   const transport = createTransport(lightSnapshot(), {
     command: async (command, current, setCurrent) => {
+      if (failures > 0) {
+        failures -= 1;
+        throw Object.assign(new Error('timed out while connecting'), { uncertain: false });
+      }
       const next = { ...current, on: command.on, observed_at: new Date().toISOString() };
       setCurrent(next);
-      throw new Error('transport detail must not reach HomeKit');
+      return next;
     },
   });
-  const harness = createHarness({ transport });
-  await harness.handler.ready;
-
-  await assert.rejects(harness.handler.service.characteristics.get(C.On).setter(false));
-  assert.equal(transport.calls.filter((call) => call.method === 'command').length, 1);
-  assert.equal(transport.calls.filter((call) => call.method === 'getLight').length, 1);
-  assert.equal(harness.handler.service.values.get(C.StatusActive), false);
-  assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.GENERAL_FAULT);
-});
-
-test('mismatched command snapshot fails without a second command', async () => {
-  const transport = createTransport(lightSnapshot(), {
-    command: async (_command, current) => current,
-  });
-  const warnings = [];
-  const log = () => {};
-  log.warn = (message) => warnings.push(message);
+  const { log, warnings } = warnLog();
   const harness = createHarness({ transport, log });
   await harness.handler.ready;
 
-  await assert.rejects(harness.handler.service.characteristics.get(C.On).setter(false));
-  assert.equal(transport.calls.filter((call) => call.method === 'command').length, 1);
-  assert.deepEqual(warnings, ['Hello Fairy: command failed: the light did not confirm the change']);
+  harness.handler.service.characteristics.get(C.On).setter(false);
+  await settle(harness.handler);
+  assert.equal(commandsOf(transport).length, 3);
+  assert.equal(harness.handler.service.values.get(C.On), false);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), true);
+  assert.deepEqual(warnings, []);
+
+  failures = 99;
+  harness.handler.service.characteristics.get(C.On).setter(true);
+  await settle(harness.handler);
+  assert.equal(commandsOf(transport).length, 6, 'one attempt plus two retries, then it gives up');
 });
 
-test('brightness is opt-in; setter delegates preset pre-read and never writes in color mode', async () => {
-  let presetState = lightSnapshot({ mode: 'preset', brightness: 30 });
-  let presetReads = 0;
-  const presetWrites = [];
-  const unknownCacheTransport = createTransport(null, {
-    command: async (command, _current, setCurrent) => {
-      if (Object.hasOwn(command, 'on')) {
-        presetWrites.push(command);
-        presetState = { ...presetState, on: command.on, observed_at: new Date().toISOString() };
-        setCurrent(presetState);
-        return presetState;
-      }
-      presetReads += 1;
-      if (presetState.mode !== 'preset') throw new Error('unsupported color mode');
-      presetWrites.push(command);
-      presetState = {
-        ...presetState,
-        brightness: command.brightness,
-        on: true,
-        observed_at: new Date().toISOString(),
-      };
-      setCurrent(presetState);
-      return presetState;
+test('an uncertain write is never retried; the light is reverted, logged and faulted', async () => {
+  const transport = createTransport(lightSnapshot({ on: true }), {
+    command: async () => {
+      throw Object.assign(new Error('timed out; a control write may have been applied'), { uncertain: true });
     },
   });
-  const preset = createHarness({
-    config: { brightnessEnabled: true },
-    snapshot: null,
-    transport: unknownCacheTransport,
+  const { log, warnings } = warnLog();
+  const harness = createHarness({ transport, log });
+  await harness.handler.ready;
+
+  harness.handler.service.characteristics.get(C.On).setter(false);
+  assert.equal(harness.handler.service.values.get(C.On), false);
+  await settle(harness.handler);
+
+  assert.equal(commandsOf(transport).length, 1);
+  assert.equal(transport.calls.filter((call) => call.method === 'getLight').length, 1);
+  assert.equal(harness.handler.service.values.get(C.On), true, 'back to the last confirmed state');
+  assert.equal(harness.handler.service.values.get(C.StatusActive), false);
+  assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.GENERAL_FAULT);
+  assert.deepEqual(warnings, [
+    'Hello Fairy: command failed: timed out',
+    'Hello Fairy: unreachable: timed out',
+  ]);
+});
+
+test('final failure after retries reverts, logs once per outage and faults', async () => {
+  const transport = createTransport(lightSnapshot({ on: true }), {
+    command: async () => { throw new Error('unable to reach the light; detail'); },
   });
-  await preset.handler.ready;
-  const setter = preset.handler.service.characteristics.get(C.Brightness).setter;
-  await setter(0);
-  await setter(75);
+  const { log, warnings } = warnLog();
+  const harness = createHarness({ transport, log });
+  await harness.handler.ready;
+  const setter = harness.handler.service.characteristics.get(C.On).setter;
 
-  assert.deepEqual(
-    unknownCacheTransport.calls.map((call) => call.method),
-    ['getLight', 'command', 'command'],
+  setter(false);
+  await settle(harness.handler);
+  assert.equal(commandsOf(transport).length, 3);
+  assert.equal(harness.handler.service.values.get(C.On), true);
+  assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.GENERAL_FAULT);
+
+  setter(false);
+  await settle(harness.handler);
+  assert.deepEqual(warnings, [
+    'Hello Fairy: command failed: unable to reach the light',
+    'Hello Fairy: unreachable: unable to reach the light',
+    'Hello Fairy: command failed: unable to reach the light',
+  ]);
+});
+
+test('a newer command supersedes a pending retry', async () => {
+  let attempts = 0;
+  const transport = createTransport(lightSnapshot({ on: true }), {
+    command: async (command, current, setCurrent) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('timed out while connecting');
+      const next = { ...current, on: command.on, observed_at: new Date().toISOString() };
+      setCurrent(next);
+      return next;
+    },
+  });
+  const harness = createHarness({ transport, deliveryBackoffMs: 60000 });
+  await harness.handler.ready;
+  const setter = harness.handler.service.characteristics.get(C.On).setter;
+
+  setter(false);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  setter(true);
+  await settle(harness.handler);
+  assert.deepEqual(commandsOf(transport), [{ on: false }, { on: true }]);
+  assert.equal(harness.handler.service.values.get(C.On), true);
+});
+
+test('a mismatched read-back is final: no retry and no second command', async () => {
+  const transport = createTransport(lightSnapshot(), {
+    command: async (_command, current) => current,
+  });
+  const { log, warnings } = warnLog();
+  const harness = createHarness({ transport, log });
+  await harness.handler.ready;
+
+  harness.handler.service.characteristics.get(C.On).setter(false);
+  await settle(harness.handler);
+  assert.equal(commandsOf(transport).length, 1);
+  assert.deepEqual(warnings, ['Hello Fairy: command failed: the light did not confirm the change']);
+  assert.equal(harness.handler.service.values.get(C.On), true, 'shows the state the light reported');
+});
+
+test('a refresh result older than a pending command does not overwrite it', async () => {
+  let clock = Date.now();
+  let releaseRefresh;
+  const refreshGate = new Promise((resolve) => { releaseRefresh = resolve; });
+  const transport = createTransport(
+    lightSnapshot({ observed_at: new Date(clock - 700000).toISOString() }),
+    { refresh: async (current) => { await refreshGate; return current; } },
   );
-  assert.deepEqual(presetWrites, [{ on: false }, { brightness: 75 }]);
-  assert.equal(presetReads, 1);
-  assert.equal(unknownCacheTransport.getCurrent().brightness, 75);
-  assert.equal(unknownCacheTransport.getCurrent().on, true);
+  const harness = createHarness({ transport, now: () => clock });
+  await harness.handler.ready;
+  const characteristic = harness.handler.service.characteristics.get(C.On);
 
-  let colorPreReads = 0;
+  assert.equal(characteristic.getter(), true);
+  characteristic.setter(false);
+  releaseRefresh();
+  await settle(harness.handler);
+  await harness.handler.refreshing;
+  assert.equal(harness.handler.service.values.get(C.On), false);
+  assert.equal(transport.calls.filter((call) => call.method === 'refresh').length, 1);
+});
+
+test('close cancels a pending delivery and its retry backoff', async () => {
+  const transport = createTransport(lightSnapshot(), {
+    command: async () => { throw new Error('timed out while connecting'); },
+  });
+  const harness = createHarness({ transport, deliveryBackoffMs: 60000 });
+  await harness.handler.ready;
+  const setter = harness.handler.service.characteristics.get(C.On).setter;
+
+  setter(false);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(commandsOf(transport).length, 1);
+  await harness.handler.close();
+  await settle(harness.handler);
+  assert.equal(commandsOf(transport).length, 1, 'no retry after close');
+
+  setter(true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(commandsOf(transport).length, 1, 'no new delivery after close');
+
+  const queued = createHarness({ transport: createTransport(lightSnapshot()) });
+  await queued.handler.ready;
+  queued.handler.service.characteristics.get(C.On).setter(false);
+  await queued.handler.close();
+  await settle(queued.handler);
+  assert.deepEqual(commandsOf(queued.transport), []);
+});
+
+test('invalid values still reject', async () => {
+  const harness = createHarness();
+  await harness.handler.ready;
+  await assert.rejects(harness.handler.service.characteristics.get(C.On).setter('on'));
+  await assert.rejects(harness.handler.setBrightness(50), 'brightness is disabled');
+  const bright = createHarness({ config: { brightnessEnabled: true } });
+  await bright.handler.ready;
+  const setter = bright.handler.service.characteristics.get(C.Brightness).setter;
+  await assert.rejects(setter(101));
+  await assert.rejects(setter(1.5));
+  assert.deepEqual(commandsOf(bright.transport), []);
+});
+
+test('brightness is delivered in the background; 0 turns off; color mode is never written', async () => {
+  const transport = createTransport(lightSnapshot({ mode: 'preset', brightness: 30 }));
+  const harness = createHarness({ config: { brightnessEnabled: true }, transport });
+  await harness.handler.ready;
+  const setter = harness.handler.service.characteristics.get(C.Brightness).setter;
+
+  setter(0);
+  await settle(harness.handler);
+  setter(75);
+  assert.equal(harness.handler.service.values.get(C.Brightness), 75);
+  assert.equal(harness.handler.service.values.get(C.On), true);
+  await settle(harness.handler);
+  assert.deepEqual(commandsOf(transport), [{ on: false }, { brightness: 75 }]);
+  assert.equal(transport.getCurrent().brightness, 75);
+  assert.equal(transport.getCurrent().on, true);
+
+  harness.handler.service.characteristics.get(C.On).setter(false);
+  harness.handler.service.characteristics.get(C.On).setter(true);
+  await settle(harness.handler);
+  assert.deepEqual(commandsOf(transport).slice(2), [{ on: true }]);
+
   const colorWrites = [];
   const colorTransport = createTransport(lightSnapshot({ mode: 'color', brightness: null }), {
     command: async (command) => {
       if (Object.hasOwn(command, 'brightness')) {
-        colorPreReads += 1;
-        throw new Error('brightness is unsupported in color mode');
+        throw Object.assign(new Error('brightness is unsupported in color mode'), {
+          name: 'UnsupportedCommandError',
+        });
       }
       colorWrites.push(command);
     },
@@ -626,8 +754,9 @@ test('brightness is opt-in; setter delegates preset pre-read and never writes in
     transport: colorTransport,
   });
   await color.handler.ready;
-  await assert.rejects(color.handler.service.characteristics.get(C.Brightness).setter(75));
-  assert.equal(colorPreReads, 1);
+  color.handler.service.characteristics.get(C.Brightness).setter(75);
+  await settle(color.handler);
+  assert.equal(commandsOf(colorTransport).length, 1, 'unsupported is not retried');
   assert.deepEqual(colorWrites, []);
   assert.equal(color.handler.service.values.get(C.StatusActive), false);
 });

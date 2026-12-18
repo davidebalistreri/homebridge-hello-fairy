@@ -129,9 +129,15 @@ See [the LXC access guide](docs/proxmox-lxc.md) for the required policy and iden
 
 The plugin starts with unknown state and never turns a light on at startup.
 Status requests and commands are bounded, serialized per controller, and verified
-using notifications. Failed or unverified commands are reported as errors and are
-not blindly repeated. If a write was already sent when a timeout occurred, its
-physical outcome may be uncertain; refresh the state before trying again.
+using notifications. A cold Bluetooth connection can take several seconds, so
+HomeKit shows a change at once and the plugin delivers it to the light in the
+background. Quick successive changes are merged: only the latest one is sent next.
+A delivery that failed before anything reached the light is retried up to twice;
+a command that may already have been applied, or that the light did not confirm,
+is never repeated. If the light cannot be reached, the plugin logs a warning,
+shows the last confirmed state again and marks the accessory as not responding.
+If a write was already sent when a timeout occurred, its physical outcome may be
+uncertain; refresh the state before trying again.
 
 HomeKit reads are answered from the last known state and never wait for Bluetooth.
 Each refresh costs a connection to the light, so a known state is refreshed only when

@@ -190,7 +190,8 @@ function createHarness({
   createTransport: factory,
   restored = [],
   now = Date.now,
-  hapTimeoutMs,
+  deliveryBackoffMs = 5,
+  deliveryTimeoutMs,
   scanResults = [],
   createScanner,
   log = { warn() {} },
@@ -215,7 +216,8 @@ function createHarness({
       createTransport: create,
       createScanner: createScanner || (() => createFakeScanner(scanResults)),
       now,
-      hapTimeoutMs,
+      deliveryBackoffMs,
+      deliveryTimeoutMs,
     },
   );
   for (const accessory of restored) platform.configureAccessory(accessory);
