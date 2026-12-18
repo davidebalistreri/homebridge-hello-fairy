@@ -101,6 +101,7 @@
       "busAddress": {
         "type": "string",
         "title": "Optional D-Bus address",
+        "description": "Leave empty for the system bus. In Docker, point to the mounted host D-Bus socket, e.g. unix:path=/host-dbus/system_bus_socket (see README).",
         "pattern": "^unix:"
       },
       "adapter": {

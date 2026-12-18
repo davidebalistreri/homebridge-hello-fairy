@@ -1,7 +1,7 @@
 {
   "name": "homebridge-hello-fairy",
   "displayName": "Homebridge Hello Fairy",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "Local Bluetooth Low Energy integration for compatible Hello Fairy lights",
   "license": "MIT",
   "author": "Davide Balistreri",

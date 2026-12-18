@@ -74,13 +74,14 @@ Each light becomes a HomeKit accessory identified by its address; the address is
 only in the local configuration and accessory cache. The 0.1 single-light fields
 (`id`, `address`, `brightnessEnabled`) are still accepted and keep their accessory.
 
-### Child bridge (recommended)
+### Child bridge (optional)
 
-Run the plugin as a Homebridge child bridge: in Homebridge UI open Plugins ->
-Hello Fairy -> Bridge Settings and enable the child bridge. A change to this
-plugin's config then restarts only its child bridge instead of all of Homebridge.
-The child bridge appears as a separate bridge to add in the Home app, and the
-lights move to it, so re-check any automations and scenes that use them.
+The plugin works on the main Homebridge bridge, which is the default. Running it
+as a child bridge is optional: in Homebridge UI open Plugins -> Hello Fairy ->
+Bridge Settings and enable it. A change to this plugin's config then restarts only
+the plugin instead of all of Homebridge, but the accessories move to a separate
+bridge that must be added in the Home app, so re-check any automations and scenes
+that use them.
 
 ### Names
 
@@ -114,12 +115,52 @@ controller at a time; disconnect the phone app before testing.
 
 ### Docker
 
-The Bluetooth adapter and BlueZ daemon run on the Linux host. The Homebridge
-container needs access to the host's D-Bus socket or to a filtered BlueZ proxy,
-with permissions for the actual Homebridge user. Keep the container unprivileged
-and grant only the access needed by the deployment. Do not start a second
-`bluetoothd` in the container. Verify `bluetooth.service`, adapter presence and
-power on the host before changing container mounts.
+The Bluetooth adapter and BlueZ daemon stay on the Linux host (`bluetoothd` must
+be running there). The plugin talks to BlueZ over the host's system D-Bus, so the
+container only needs the host's D-Bus socket: no `--privileged`, no device
+passthrough and no `network_mode` change.
+
+With the official `homebridge/homebridge` image, mount the host directory
+`/run/dbus` at a path outside `/run`, for example in `docker-compose.yml`:
+
+```yaml
+volumes:
+  - ./volumes/homebridge:/homebridge
+  - /run/dbus:/host-dbus
+```
+
+and set the socket in the platform config:
+
+```json
+"busAddress": "unix:path=/host-dbus/system_bus_socket"
+```
+
+Mounting the directory, not the socket file, keeps working if the host's D-Bus
+restarts. After changing volumes, recreate the container with
+`docker compose up -d --force-recreate`; a plain restart or a host reboot keeps the
+old mounts. To check that the socket is visible:
+
+```sh
+docker exec homebridge ls -l /host-dbus/system_bus_socket
+```
+
+The container runs as root by default, which BlueZ's default D-Bus policy allows.
+If it runs as a non-root user, the host's D-Bus policy must allow that UID to talk
+to `org.bluez`.
+
+Two mounts to avoid:
+
+- Do not mount the host `/run/dbus` onto `/run/dbus` in the container. The image
+  runs its own `dbus-daemon` (for Avahi), which then replaces the host's system bus
+  socket: on the host `systemctl` and `bluetoothd` stop working until a reboot, and
+  the plugin fails with `org.bluez was not provided`. If this already happened, fix
+  the compose file, recreate the container and reboot the host to restore its D-Bus.
+- Do not bind the single socket file somewhere under `/run` (for example
+  `/run/host-dbus/system_bus_socket`). The image's init (s6-overlay) manages `/run`
+  and the container fails to start with `error mounting ... not a directory`.
+
+Do not start a second `bluetoothd` in the container, and verify
+`bluetooth.service`, adapter presence and power on the host before changing mounts.
 
 ### Proxmox LXC
 
