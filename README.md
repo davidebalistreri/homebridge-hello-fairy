@@ -4,12 +4,11 @@ A local, Linux Bluetooth Low Energy plugin for compatible Hello Fairy string lig
 Each light is exposed as a standard Homebridge `Lightbulb`; no cloud account or additional home
 automation service is required.
 
-This is an unpublished first implementation, not a universal Hello Fairy driver.
-The GATT profile and power commands have been checked on one string-light
-controller; other Hello Fairy products found by discovery may use a different
-protocol and then fail their status check. Preset
-brightness uses a device-specific status scale and is disabled by default; changes
-to brightness have not yet been visually validated. Color, effects, curtains, and
+This is an early implementation, not a universal Hello Fairy driver.
+The GATT profile and power have been checked on one string-light controller. Other
+Hello Fairy products found by discovery may use a different protocol and fail their
+status check. Preset brightness uses a device-specific status scale, is disabled by
+default, and should be checked on each controller. Color, effects, curtains, and
 other firmware variants have not been validated.
 
 ## Requirements
@@ -134,7 +133,10 @@ HomeKit shows a change at once and the plugin delivers it to the light in the
 background. Quick successive changes are merged: only the latest one is sent next.
 A delivery that failed before anything reached the light is retried up to twice;
 a command that may already have been applied, or that the light did not confirm,
-is never repeated. If the light cannot be reached, the plugin logs a warning,
+is never repeated. If a brightness read-back differs from the request, the plugin
+retries the status read twice without repeating the command. If it still differs,
+the log reports the requested and observed values. If the light cannot be reached,
+the plugin logs a warning,
 shows the last confirmed state again and marks the accessory as not responding.
 If a write was already sent when a timeout occurred, its physical outcome may be
 uncertain; refresh the state before trying again.
@@ -142,10 +144,12 @@ uncertain; refresh the state before trying again.
 HomeKit reads are answered from the last known state and never wait for Bluetooth.
 Each refresh costs a connection to the light, so a known state is refreshed only when
 HomeKit reads it and it is older than `refreshMinutes` (10 by default; 0 never
-refreshes a known state). The state also updates after every command. The light
-changes on its own only through its app or remote, so a longer interval is usually
-fine. The accessory reports a fault only after a failed exchange with the light, and
-the log says why.
+refreshes a known state). If a refresh fails, it is retried twice in the background;
+commands take priority over those retries. After the retries are exhausted, the next
+refresh can start after a two-minute cooldown. The state also updates after every
+command. The light changes on its own only through its app or remote, so a longer
+interval is usually fine. The accessory reports a fault only after a failed exchange
+with the light, and the log says why.
 
 A connection stays open for `keepConnectedSeconds` after the last exchange (60 by
 default), so consecutive commands answer in well under a second instead of

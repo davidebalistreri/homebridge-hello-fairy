@@ -121,7 +121,16 @@
   "layout": [
     "enabled",
     "discovery",
-    "devices",
+    {
+      "key": "devices",
+      "type": "array",
+      "items": [
+        "devices[].address",
+        "devices[].name",
+        "devices[].enabled",
+        "devices[].brightnessEnabled"
+      ]
+    },
     {
       "type": "fieldset",
       "title": "Advanced",

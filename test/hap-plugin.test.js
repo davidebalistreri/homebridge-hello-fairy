@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { HAP_OPERATION_TIMEOUT_MS, sanitizeName } = require('../lib/accessory');
+const { HAP_OPERATION_TIMEOUT_MS, REFRESH_COOLDOWN_MS, sanitizeName } = require('../lib/accessory');
 const register = require('../index');
 const { validatePlatformConfig } = require('../lib/platform');
 
@@ -654,19 +654,177 @@ test('a mismatched read-back is final: no retry and no second command', async ()
   assert.equal(harness.handler.service.values.get(C.On), true, 'shows the state the light reported');
 });
 
+test('a BLE command mismatch applies its valid observed state without faulting the light', async () => {
+  const observed = lightSnapshot({ brightness: 15 });
+  const mismatchMessage = 'brightness read-back mismatch: requested=10, observed=15';
+  const mismatch = Object.assign(new Error(mismatchMessage), {
+    name: 'CommandNotVerifiedError',
+    observed,
+  });
+  const transport = createTransport(lightSnapshot({ brightness: 30 }), {
+    command: async () => { throw mismatch; },
+  });
+  const { log, warnings } = warnLog();
+  const harness = createHarness({ config: { brightnessEnabled: true }, transport, log });
+  await harness.handler.ready;
+
+  harness.handler.service.characteristics.get(C.Brightness).setter(10);
+  await settle(harness.handler);
+
+  assert.deepEqual(commandsOf(transport), [{ brightness: 10 }]);
+  assert.equal(harness.handler.service.values.get(C.Brightness), 15);
+  assert.equal(harness.handler.service.values.get(C.On), true);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), true);
+  assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.NO_FAULT);
+  assert.deepEqual(warnings, [`Hello Fairy: command not verified: ${mismatchMessage}`]);
+  assert.match(warnings[0], /requested=10/);
+  assert.match(warnings[0], /observed=15/);
+  assert.equal(warnings[0].includes(';'), false);
+});
+
+test('a brightness mismatch without a readable preset snapshot retains fail-safe fault behavior', async () => {
+  const invalidSnapshots = [
+    undefined,
+    lightSnapshot({ id: 'unexpected-light' }),
+    lightSnapshot({ available: false }),
+    lightSnapshot({ mode: 'color', brightness: null }),
+  ];
+
+  for (const observed of invalidSnapshots) {
+    const mismatch = Object.assign(new Error('brightness read-back did not match the request'), {
+      name: 'CommandNotVerifiedError',
+      observed,
+    });
+    const transport = createTransport(lightSnapshot({ brightness: 30 }), {
+      command: async () => { throw mismatch; },
+    });
+    const harness = createHarness({ config: { brightnessEnabled: true }, transport });
+    await harness.handler.ready;
+
+    harness.handler.service.characteristics.get(C.Brightness).setter(10);
+    await settle(harness.handler);
+
+    assert.deepEqual(commandsOf(transport), [{ brightness: 10 }]);
+    assert.equal(harness.handler.service.values.get(C.Brightness), 30);
+    assert.equal(harness.handler.service.values.get(C.StatusActive), false);
+    assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.GENERAL_FAULT);
+  }
+});
+
+test('a newer brightness command survives an unreadable color-mode mismatch snapshot', async () => {
+  let releaseFirst;
+  const firstCommand = new Promise((resolve) => { releaseFirst = resolve; });
+  let attempts = 0;
+  let brightnessBeforeNextCommand;
+  const colorObserved = lightSnapshot({ mode: 'color', brightness: null });
+  const mismatch = Object.assign(new Error(
+    'brightness request 10% was not verified (controller reported mode=color, scene=unknown, brightness=unknown)',
+  ), {
+    name: 'CommandNotVerifiedError',
+    observed: colorObserved,
+  });
+  const transport = createTransport(lightSnapshot({ brightness: 30 }), {
+    command: async (command, current, setCurrent) => {
+      attempts += 1;
+      if (attempts === 1) {
+        await firstCommand;
+        throw mismatch;
+      }
+      brightnessBeforeNextCommand = current.brightness;
+      const next = {
+        ...current,
+        on: true,
+        brightness: command.brightness,
+        mode: 'preset',
+        observed_at: new Date().toISOString(),
+      };
+      setCurrent(next);
+      return next;
+    },
+  });
+  const { log, warnings } = warnLog();
+  const harness = createHarness({ config: { brightnessEnabled: true }, transport, log });
+  await harness.handler.ready;
+
+  harness.handler.service.characteristics.get(C.Brightness).setter(10);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 1, 'the initial brightness command is in flight');
+  harness.handler.service.characteristics.get(C.Brightness).setter(70);
+  releaseFirst();
+  await settle(harness.handler);
+
+  assert.deepEqual(commandsOf(transport), [{ brightness: 10 }, { brightness: 70 }]);
+  assert.equal(brightnessBeforeNextCommand, 30, 'the unreadable color snapshot was not applied');
+  assert.equal(harness.handler.service.values.get(C.Brightness), 70);
+  assert.equal(harness.handler.service.values.get(C.On), true);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), true);
+  assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.NO_FAULT);
+  assert.deepEqual(warnings, [
+    'Hello Fairy: command failed: brightness request 10% was not verified (controller reported mode=color, scene=unknown, brightness=unknown)',
+  ]);
+});
+
+test('a newer command survives a mismatch snapshot and is delivered next', async () => {
+  let releaseFirst;
+  const firstCommand = new Promise((resolve) => { releaseFirst = resolve; });
+  let attempts = 0;
+  const observed = lightSnapshot({ brightness: 15 });
+  const mismatch = Object.assign(new Error('brightness read-back mismatch: requested=10, observed=15'), {
+    name: 'CommandNotVerifiedError',
+    observed,
+  });
+  const transport = createTransport(lightSnapshot({ brightness: 30 }), {
+    command: async (command, current, setCurrent) => {
+      attempts += 1;
+      if (attempts === 1) {
+        await firstCommand;
+        throw mismatch;
+      }
+      const next = {
+        ...current,
+        on: true,
+        brightness: command.brightness,
+        observed_at: new Date().toISOString(),
+      };
+      setCurrent(next);
+      return next;
+    },
+  });
+  const { log, warnings } = warnLog();
+  const harness = createHarness({ config: { brightnessEnabled: true }, transport, log });
+  await harness.handler.ready;
+
+  harness.handler.service.characteristics.get(C.Brightness).setter(10);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 1, 'the first command is still in flight');
+  harness.handler.service.characteristics.get(C.Brightness).setter(70);
+  releaseFirst();
+  await settle(harness.handler);
+
+  assert.deepEqual(commandsOf(transport), [{ brightness: 10 }, { brightness: 70 }]);
+  assert.equal(harness.handler.service.values.get(C.Brightness), 70);
+  assert.equal(harness.handler.service.values.get(C.On), true);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), true);
+  assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.NO_FAULT);
+  assert.deepEqual(warnings, ['Hello Fairy: command not verified: brightness read-back mismatch: requested=10, observed=15']);
+});
+
 test('a refresh result older than a pending command does not overwrite it', async () => {
   let clock = Date.now();
   let releaseRefresh;
+  let enterRefresh;
   const refreshGate = new Promise((resolve) => { releaseRefresh = resolve; });
+  const refreshStarted = new Promise((resolve) => { enterRefresh = resolve; });
   const transport = createTransport(
     lightSnapshot({ observed_at: new Date(clock - 700000).toISOString() }),
-    { refresh: async (current) => { await refreshGate; return current; } },
+    { refresh: async (current) => { enterRefresh(); await refreshGate; return current; } },
   );
   const harness = createHarness({ transport, now: () => clock });
   await harness.handler.ready;
   const characteristic = harness.handler.service.characteristics.get(C.On);
 
   assert.equal(characteristic.getter(), true);
+  await refreshStarted;
   characteristic.setter(false);
   releaseRefresh();
   await settle(harness.handler);
@@ -761,31 +919,203 @@ test('brightness is delivered in the background; 0 turns off; color mode is neve
   assert.equal(color.handler.service.values.get(C.StatusActive), false);
 });
 
-test('a failed refresh faults the accessory, is logged once and respects the cooldown', async () => {
+test('a read-only refresh retries transient errors and recovers without commands', async () => {
+  const now = Date.now();
+  const old = lightSnapshot({ observed_at: new Date(now - 700000).toISOString() });
+  const fresh = lightSnapshot({ on: false, observed_at: new Date(now).toISOString() });
+  let refreshCount = 0;
+  const transport = createTransport(old, {
+    refresh: async () => {
+      refreshCount += 1;
+      if (refreshCount < 3) throw new Error('connection timed out; detail');
+      return fresh;
+    },
+  });
+  const harness = createHarness({ transport, now: () => now, deliveryBackoffMs: 60000 });
+  await harness.handler.ready;
+
+  const getter = harness.handler.service.characteristics.get(C.On).getter;
+  assert.equal(getter(), true);
+  const refreshing = harness.handler.refreshing;
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(refreshCount, 1);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), false);
+  assert.throws(() => getter(), 'a failed exchange marks the accessory unavailable before retrying');
+  assert.equal(typeof harness.handler.wakeBackoff, 'function');
+
+  harness.handler.wakeBackoff();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(refreshCount, 2);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), false);
+  harness.handler.wakeBackoff();
+  await refreshing;
+
+  assert.equal(refreshCount, 3, 'initial refresh plus two bounded retries');
+  assert.equal(getter(), false);
+  assert.deepEqual(commandsOf(transport), [], 'refresh retries never send control commands');
+  assert.equal(harness.handler.service.values.get(C.StatusActive), true);
+});
+
+test('a command arriving during a refresh interrupts retries and runs next', async () => {
+  const old = lightSnapshot({ observed_at: new Date(Date.now() - 700000).toISOString() });
+  let refreshCount = 0;
+  let enterRefresh;
+  let rejectRefresh;
+  const refreshStarted = new Promise((resolve) => { enterRefresh = resolve; });
+  const refreshGate = new Promise((_resolve, reject) => { rejectRefresh = reject; });
+  const transport = createTransport(old, {
+    refresh: () => {
+      refreshCount += 1;
+      enterRefresh();
+      return refreshGate;
+    },
+  });
+  const harness = createHarness({ transport, deliveryBackoffMs: 60000 });
+  await harness.handler.ready;
+
+  const getter = harness.handler.service.characteristics.get(C.On).getter;
+  assert.equal(getter(), true);
+  const refreshing = harness.handler.refreshing;
+  await refreshStarted;
+  harness.handler.service.characteristics.get(C.On).setter(false);
+  rejectRefresh(new Error('connection timed out'));
+  await refreshing;
+  await settle(harness.handler);
+
+  assert.equal(refreshCount, 1, 'a pending command prevents any read retry');
+  assert.deepEqual(commandsOf(transport), [{ on: false }]);
+  assert.deepEqual(transport.calls.map((call) => call.method), ['getLight', 'refresh', 'command']);
+});
+
+test('a command wakes refresh backoff and runs before another read', async () => {
   const old = lightSnapshot({ observed_at: new Date(Date.now() - 700000).toISOString() });
   let refreshCount = 0;
   const transport = createTransport(old, {
     refresh: async () => {
       refreshCount += 1;
-      throw new Error('connection timed out; detail');
+      throw new Error('connection timed out');
+    },
+  });
+  const harness = createHarness({ transport, deliveryBackoffMs: 60000 });
+  await harness.handler.ready;
+
+  const getter = harness.handler.service.characteristics.get(C.On).getter;
+  assert.equal(getter(), true);
+  const refreshing = harness.handler.refreshing;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(refreshCount, 1);
+  assert.equal(typeof harness.handler.wakeBackoff, 'function');
+
+  harness.handler.service.characteristics.get(C.On).setter(false);
+  assert.equal(harness.handler.wakeBackoff, null, 'the pending retry backoff is cleared immediately');
+  await refreshing;
+  await settle(harness.handler);
+
+  assert.equal(refreshCount, 1);
+  assert.deepEqual(commandsOf(transport), [{ on: false }]);
+  assert.deepEqual(transport.calls.map((call) => call.method), ['getLight', 'refresh', 'command']);
+});
+
+test('shutdown during refresh backoff stops retries', async () => {
+  const old = lightSnapshot({ observed_at: new Date(Date.now() - 700000).toISOString() });
+  let refreshCount = 0;
+  const transport = createTransport(old, {
+    refresh: async () => {
+      refreshCount += 1;
+      throw new Error('connection timed out');
+    },
+  });
+  const harness = createHarness({ transport, deliveryBackoffMs: 60000 });
+  await harness.handler.ready;
+
+  const getter = harness.handler.service.characteristics.get(C.On).getter;
+  assert.equal(getter(), true);
+  const refreshing = harness.handler.refreshing;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(refreshCount, 1);
+  assert.equal(typeof harness.handler.wakeBackoff, 'function');
+
+  await Promise.all([harness.handler.close(), refreshing]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(refreshCount, 1, 'shutdown cancels the pending retry');
+  assert.deepEqual(commandsOf(transport), []);
+});
+
+test('shutdown aborts an in-flight refresh', async () => {
+  const old = lightSnapshot({ observed_at: new Date(Date.now() - 700000).toISOString() });
+  let refreshCount = 0;
+  let refreshStarted;
+  let signal;
+  let inFlight = false;
+  const started = new Promise((resolve) => { refreshStarted = resolve; });
+  const transport = createTransport(old, {
+    refresh: (_current, options) => {
+      refreshCount += 1;
+      signal = options.signal;
+      inFlight = true;
+      refreshStarted();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          inFlight = false;
+          reject(Object.assign(new Error('request aborted'), { name: 'AbortError' }));
+        }, { once: true });
+      });
+    },
+  });
+  const harness = createHarness({ transport, deliveryBackoffMs: 60000 });
+  await harness.handler.ready;
+
+  assert.equal(harness.handler.service.characteristics.get(C.On).getter(), true);
+  const refreshing = harness.handler.refreshing;
+  await started;
+  assert.equal(inFlight, true);
+  await Promise.all([harness.handler.close(), refreshing]);
+
+  assert.equal(signal.aborted, true);
+  assert.equal(inFlight, false);
+  assert.equal(refreshCount, 1, 'shutdown prevents further refresh attempts');
+  assert.deepEqual(commandsOf(transport), []);
+});
+
+test('a failed refresh respects the cooldown and recovers after it expires', async () => {
+  let now = Date.now();
+  const old = lightSnapshot({ observed_at: new Date(now - 700000).toISOString() });
+  const fresh = lightSnapshot({ observed_at: new Date(now + REFRESH_COOLDOWN_MS).toISOString() });
+  let refreshCount = 0;
+  const transport = createTransport(old, {
+    refresh: async () => {
+      refreshCount += 1;
+      if (refreshCount <= 3) throw new Error('connection timed out; detail');
+      return fresh;
     },
   });
   const warnings = [];
   const log = () => {};
   log.warn = (message) => warnings.push(message);
   log.info = () => {};
-  const harness = createHarness({ transport, log });
+  const harness = createHarness({ transport, log, now: () => now, deliveryBackoffMs: 1 });
   await harness.handler.ready;
 
   const getter = harness.handler.service.characteristics.get(C.On).getter;
-  assert.equal(await getter(), true);
+  assert.equal(getter(), true);
   await harness.handler.refreshing;
   assert.throws(() => getter());
   assert.throws(() => getter());
-  assert.equal(refreshCount, 1);
+  assert.equal(refreshCount, 3);
   assert.equal(harness.handler.service.values.get(C.StatusActive), false);
   assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.GENERAL_FAULT);
   assert.deepEqual(warnings, ['Hello Fairy: unreachable: connection timed out']);
+
+  now += REFRESH_COOLDOWN_MS - 1;
+  assert.throws(() => getter());
+  assert.equal(refreshCount, 3, 'cooldown suppresses another refresh sequence');
+  now += 1;
+  assert.throws(() => getter());
+  await harness.handler.refreshing;
+  assert.equal(refreshCount, 4);
+  assert.equal(getter(), true);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), true);
 });
 
 test('platform shutdown closes the injected transport when supported', async () => {

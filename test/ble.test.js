@@ -16,7 +16,12 @@ const {
   WRITE_UUID,
   NOTIFY_UUID,
 } = require('../lib/ble/protocol');
-const { createTransport, ControllerBusyError, UnsupportedCommandError } = require('../lib/ble');
+const {
+  createTransport,
+  CommandNotVerifiedError,
+  ControllerBusyError,
+  UnsupportedCommandError,
+} = require('../lib/ble');
 
 const ADDRESS = 'A4:C1:38:12:34:56';
 const ADAPTER_PATH = '/org/bluez/hci0';
@@ -836,6 +841,89 @@ test('brightness is opt-in, keeps the scene, and verifies off-to-on behavior', a
   assert.ok(writes.some((frame) => frame[1] === 0x03 && frame.readUInt16BE(5) === 300));
   assert.ok(writes.some((frame) => frame[1] === 0x02 && frame[3] === 1));
   assert.equal(fake.calls.pair, 0);
+  await transport.close();
+});
+
+test('brightness read-back retries a stale status without repeating the preset write', async () => {
+  const fake = new FakeBluez({ initialOn: true });
+  const currentStatusFrame = fake.statusFrame.bind(fake);
+  let statusResponses = 0;
+  fake.statusFrame = () => {
+    statusResponses += 1;
+    if (statusResponses === 2) return presetStatus({ on: true, scene: 1, brightness: 15 });
+    return currentStatusFrame();
+  };
+  const transport = makeTransport(fake);
+
+  const result = await transport.command({ brightness: 30 });
+  assert.equal(result.brightness, 30);
+  assert.equal(statusResponses, 3, 'the stale read-back is followed by one confirming read');
+  assert.equal(fake.calls.writes.filter((frame) => frame[1] === 0x03).length, 1);
+  assert.equal(fake.calls.writes.filter((frame) => frame[1] === 0x02).length, 0);
+  assert.equal(fake.calls.writes.filter((frame) => frame[1] === 0x01).length, 3);
+  await transport.close();
+});
+
+test('persistent brightness mismatch reports the observed snapshot after one preset write', async () => {
+  const fake = new FakeBluez({ initialOn: true });
+  fake.statusFrame = () => presetStatus({ on: true, scene: 1, brightness: 15 });
+  const transport = makeTransport(fake);
+
+  await assert.rejects(transport.command({ brightness: 10 }), (error) => {
+    assert.ok(error instanceof CommandNotVerifiedError);
+    assert.match(error.message, /brightness request 10% was not verified \(controller reported mode=preset, scene=1, brightness=15%\)/);
+    assert.equal(error.message.includes(ADDRESS), false, 'diagnostics do not contain the BLE address');
+    assert.deepEqual({
+      available: error.observed.available,
+      on: error.observed.on,
+      brightness: error.observed.brightness,
+      mode: error.observed.mode,
+    }, { available: true, on: true, brightness: 15, mode: 'preset' });
+    return true;
+  });
+
+  assert.equal(fake.calls.writes.filter((frame) => frame[1] === 0x03).length, 1);
+  assert.equal(fake.calls.writes.filter((frame) => frame[1] === 0x02).length, 0);
+  assert.equal(fake.calls.writes.filter((frame) => frame[1] === 0x01).length, 4);
+  await transport.close();
+});
+
+test('aborting during brightness verification pause sends no further frames and reports uncertainty', async () => {
+  const fake = new FakeBluez({ initialOn: true });
+  const controller = new AbortController();
+  const currentStatusFrame = fake.statusFrame.bind(fake);
+  const secondStatusNotification = new Promise((resolve) => {
+    const emitNotification = fake.emitNotification.bind(fake);
+    let notifications = 0;
+    fake.emitNotification = (frame) => {
+      emitNotification(frame);
+      notifications += 1;
+      if (notifications === 2) resolve();
+    };
+  });
+  let statusResponses = 0;
+  fake.statusFrame = () => {
+    statusResponses += 1;
+    if (statusResponses === 2) return presetStatus({ on: true, scene: 1, brightness: 15 });
+    return currentStatusFrame();
+  };
+  const transport = makeTransport(fake);
+  const pending = transport.command({ brightness: 30 }, { signal: controller.signal });
+
+  await secondStatusNotification;
+  await new Promise((resolve) => setImmediate(resolve));
+  const framesBeforeAbort = fake.calls.writes.length;
+  assert.equal(fake.calls.writes.filter((frame) => frame[1] === 0x03).length, 1);
+  assert.equal(fake.calls.writes.filter((frame) => frame[1] === 0x01).length, 2);
+
+  controller.abort();
+  await assert.rejects(pending, (error) => (
+    error.name === 'AbortError' && error.uncertain === true
+  ));
+  await new Promise((resolve) => setTimeout(resolve, 180));
+
+  assert.equal(fake.calls.writes.length, framesBeforeAbort, 'abort prevents further GATT frames');
+  assert.equal(fake.calls.writes.filter((frame) => frame[1] === 0x03).length, 1);
   await transport.close();
 });
 
