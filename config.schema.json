@@ -71,6 +71,12 @@
               "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$",
               "required": true
             },
+            "name": {
+              "type": "string",
+              "title": "Name",
+              "description": "Optional. Replaces the name advertised by the light, e.g. the name used in the Hello Fairy app.",
+              "maxLength": 64
+            },
             "enabled": {
               "type": "boolean",
               "title": "Enabled",

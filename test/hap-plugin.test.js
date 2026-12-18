@@ -204,6 +204,10 @@ test('config validates BLE identity and defaults brightness to disabled', () => 
   assert.throws(() => validatePlatformConfig({ enabled: true, discoveryIntervalMinutes: -1 }));
   assert.throws(() => validatePlatformConfig({ enabled: true, minRssi: 10 }));
   assert.throws(() => validatePlatformConfig({ enabled: true, devices: [{ address: 'nope' }] }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, devices: [{ address: OTHER_ADDRESS, name: '***' }] }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, devices: [{ address: OTHER_ADDRESS, name: 42 }] }));
+  assert.equal(validatePlatformConfig({ enabled: true, devices: [{ address: OTHER_ADDRESS, name: ' Porch lights ' }] })
+    .devices[0].name, 'Porch lights');
   assert.throws(() => validatePlatformConfig({ enabled: true, devices: [{ address: OTHER_ADDRESS, enabled: 'no' }] }));
   assert.throws(() => validatePlatformConfig({
     enabled: true, devices: [{ address: OTHER_ADDRESS }, { address: OTHER_ADDRESS.toLowerCase() }],
@@ -260,6 +264,48 @@ test('discovery publishes every Hello Fairy found with its advertised name, with
 
   await platform.discover();
   assert.equal(api.registeredAccessories.length, 1, 'a known light is not added twice');
+});
+
+test('a configured name replaces the advertised name and needs no connection', async () => {
+  const { api, platform, transports } = discoveryHarness({
+    config: { devices: [{ address: TEST_ADDRESS, name: '  Porch lights ' }] },
+    scanResults: [{ address: TEST_ADDRESS, name: 'Hello Fairy-EEFF', rssi: -60 }],
+  });
+  assert.equal(api.registeredAccessories.length, 1, 'published at once with the configured name');
+  await platform.ready;
+
+  const [accessory] = api.registeredAccessories;
+  assert.equal(accessory.displayName, 'Porch lights');
+  assert.equal(accessory.context.helloFairy.deviceName, 'Hello Fairy-EEFF');
+  const handler = platform.handlers.get(accessory.UUID);
+  assert.equal(handler.service.values.get(C.Name), 'Porch lights');
+  assert.deepEqual(transports[0].calls.filter((call) => call.method === 'refresh'), []);
+
+  handler.setDeviceName('Hello Fairy-renamed');
+  assert.equal(accessory.displayName, 'Porch lights');
+});
+
+test('adding a name renames a cached light; removing it restores the device name', async () => {
+  const cached = new FakePlatformAccessory('Hello Fairy-EEFF', 'uuid:homebridge-hello-fairy:ble-aabbccddeeff');
+  cached.context.helloFairy = {
+    plugin: 'homebridge-hello-fairy', id: 'ble-aabbccddeeff', address: TEST_ADDRESS, deviceName: 'Hello Fairy-EEFF',
+  };
+  const named = discoveryHarness({
+    config: { discovery: 'off', devices: [{ address: TEST_ADDRESS, name: 'Porch lights' }] },
+    restored: [cached],
+  });
+  await named.platform.ready;
+  assert.equal(cached.displayName, 'Porch lights');
+  assert.deepEqual(named.api.updatedAccessories, [cached]);
+  await named.platform.close();
+
+  const unnamed = discoveryHarness({
+    scanResults: [{ address: TEST_ADDRESS, name: 'Hello Fairy-EEFF', rssi: -60 }],
+    restored: [cached],
+  });
+  await unnamed.platform.ready;
+  assert.equal(cached.displayName, 'Hello Fairy-EEFF');
+  assert.deepEqual(unnamed.api.unregisteredAccessories, [], 'a light removed from the list keeps its accessory');
 });
 
 test('a disabled device is never published and is removed from the cache', async () => {

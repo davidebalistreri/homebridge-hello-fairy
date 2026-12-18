@@ -61,6 +61,7 @@ Bluetooth radio with other services, so keep the interval long.
 
 `devices` lists lights with explicit settings, by BLE address:
 
+- `name` replaces the name advertised by the light (see below).
 - `enabled: false` blocks a light: it is never added and is removed if cached.
 - `brightnessEnabled: true` exposes preset brightness for that light.
 - With `discovery: "allowlist"` only listed lights are used; other lights found are
@@ -76,13 +77,20 @@ only in the local configuration and accessory cache. The 0.1 single-light fields
 
 ### Names
 
-The accessory name is the name advertised by the controller (BlueZ `Name`), such as
-`Hello Fairy-1A2B`. Names given in the Hello Fairy phone app are stored by the app,
-not on the controller, so they cannot be read over Bluetooth: rename the accessory in
-the Home app. A light added from a scan is published with its scanned name. A listed
-light that was never scanned is read once, without control writes, before it is
+By default the accessory name is the name advertised by the controller (BlueZ
+`Name`), such as `Hello Fairy-1A2B`. Names given in the Hello Fairy phone app are
+stored by the app, not on the controller, so they cannot be read over Bluetooth. To
+use such a name, add the light to `devices` with a `name`; it replaces the advertised
+name and is used from the first publication, without connecting to the light.
+
+A light added from a scan is published with its scanned name. A listed light without
+`name` that was never scanned is read once, without control writes, before it is
 published; if it cannot be reached it is published as `Hello Fairy` and renamed when
-its name becomes known. HomeKit may keep the name it saw first.
+its name becomes known.
+
+Homebridge updates the accessory name when it changes, but the Home app usually keeps
+the name it showed when the accessory was added. Set `name` before the light first
+appears in Home, or rename the accessory in the Home app.
 
 ### Brightness and Bluetooth access
 
