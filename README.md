@@ -134,7 +134,9 @@ See [the LXC access guide](docs/proxmox-lxc.md) for the required policy and iden
 
 ## Behavior
 
-The plugin starts with unknown state and never turns a light on at startup.
+The plugin never connects to a light at startup and never turns one on. It shows the
+last state the light confirmed, which Homebridge keeps across restarts; before any
+state is known a light shows off at full brightness, without a fault.
 Status requests and commands are bounded, serialized per controller, and verified
 using notifications. A cold Bluetooth connection can take several seconds, so
 HomeKit shows a change at once and the plugin delivers it to the light in the
@@ -147,17 +149,14 @@ the log reports the requested and observed values. If the light cannot be reache
 the plugin logs a warning,
 shows the last confirmed state again and marks the accessory as not responding.
 If a write was already sent when a timeout occurred, its physical outcome may be
-uncertain; refresh the state before trying again.
+uncertain; check the light before trying again.
 
-HomeKit reads are answered from the last known state and never wait for Bluetooth.
-Each refresh costs a connection to the light, so a known state is refreshed only when
-HomeKit reads it and it is older than `refreshMinutes` (10 by default; 0 never
-refreshes a known state). If a refresh fails, it is retried twice in the background;
-commands take priority over those retries. After the retries are exhausted, the next
-refresh can start after a two-minute cooldown. The state also updates after every
-command. The light changes on its own only through its app or remote, so a longer
-interval is usually fine. The accessory reports a fault only after a failed exchange
-with the light, and the log says why.
+HomeKit reads are always answered from the remembered state and never wait for
+Bluetooth: the plugin connects to a light only to deliver a command, because a
+connection makes the light flicker for a few seconds. It assumes nothing else changes
+the light, so there is no periodic refresh (`refreshMinutes` from earlier versions is
+ignored). The state is updated after every confirmed command. The accessory reports a
+fault only after a failed delivery, and the next successful one clears it.
 
 A connection stays open for `keepConnectedSeconds` after the last exchange (60 by
 default), so consecutive commands answer in well under a second instead of
@@ -165,6 +164,12 @@ reconnecting each time. The light accepts one connection: while the plugin holds
 the phone app cannot connect. Set 0 to disconnect at once. The scan before a connection is
 time-limited and filtered for that light's address; BlueZ discovery still uses the
 shared radio.
+The connection is made as quickly as the radio allows: the object tree read by the
+scan that sees the light is reused, a ServicesResolved signal ends the wait for GATT
+services at once, and a Connect that fails within about two seconds with a connection
+abort is retried once (never after a control write). Run Homebridge in debug mode (`-D`)
+to log the duration of each phase (discovery, connect, services, notifications) to see
+where time goes; no addresses or payloads are logged.
 A low or intermittent signal can prevent operation within HomeKit's response
 deadline. Other Bluetooth services must be checked after sharing an adapter.
 BlueZ keeps a link open after the process that opened it exits, for example

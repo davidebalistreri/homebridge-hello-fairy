@@ -189,6 +189,7 @@ function createHarness({
   transport = createTransport(snapshot),
   createTransport: factory,
   restored = [],
+  state = null,
   now = Date.now,
   deliveryBackoffMs = 5,
   deliveryTimeoutMs,
@@ -221,6 +222,14 @@ function createHarness({
     },
   );
   for (const accessory of restored) platform.configureAccessory(accessory);
+  if (state) {
+    // A light whose last confirmed state was kept by an earlier run.
+    const remembered = new FakePlatformAccessory('Hello Fairy', api.hap.uuid.generate('homebridge-hello-fairy:lights-main'));
+    remembered.context.helloFairy = {
+      plugin: 'homebridge-hello-fairy', id: 'lights-main', address: TEST_ADDRESS, state,
+    };
+    platform.configureAccessory(remembered);
+  }
   api.emit('didFinishLaunching');
 
   const uuid = api.hap.uuid.generate('homebridge-hello-fairy:lights-main');

@@ -116,6 +116,9 @@ class FakeBluez {
     this.failPowerWrite = false;
     this.delayWritesMs = 0;
     this.connectDelayMs = 0;
+    this.connectErrors = [];
+    this.discoverAfterMs = 0;
+    this.servicesDelayMs = 0;
     this.onConnectSuccess = null;
     this.disconnectGate = null;
     this.onDisconnectStart = null;
@@ -129,6 +132,13 @@ class FakeBluez {
       },
       StartDiscovery: async () => {
         this.calls.starts += 1;
+        if (this.discoverAfterMs) {
+          setTimeout(() => {
+            this.discovered = true;
+            this.emitProperties(DEVICE_PATH, DEVICE, { RSSI: v('n', -48) });
+          }, this.discoverAfterMs).unref();
+          return;
+        }
         this.discovered = true;
         this.emitProperties(DEVICE_PATH, DEVICE, { RSSI: v('n', -48) });
       },
@@ -138,6 +148,7 @@ class FakeBluez {
       Connect: async () => {
         this.calls.connects += 1;
         if (this.connectDelayMs) await new Promise((resolve) => setTimeout(resolve, this.connectDelayMs));
+        if (this.connectErrors.length > 0) throw this.connectErrors.shift();
         if (this.failConnect) {
           if (this.connectFailsAfterConnecting) {
             this.connected = true;
@@ -146,7 +157,14 @@ class FakeBluez {
           throw new Error('cached Device1.Connect failed');
         }
         this.connected = true;
-        this.servicesResolved = true;
+        if (this.servicesDelayMs) {
+          setTimeout(() => {
+            this.servicesResolved = true;
+            this.emitProperties(DEVICE_PATH, DEVICE, { ServicesResolved: v('b', true) });
+          }, this.servicesDelayMs).unref();
+        } else {
+          this.servicesResolved = true;
+        }
         if (this.onConnectSuccess) this.onConnectSuccess();
       },
       Disconnect: async () => {
@@ -173,7 +191,8 @@ class FakeBluez {
         return this.writeValue(bytes, options);
       },
     };
-    this.manager = { GetManagedObjects: async () => this.managedObjects() };
+    this.managedObjectReads = 0;
+    this.manager = { GetManagedObjects: async () => { this.managedObjectReads += 1; return this.managedObjects(); } };
   }
 
   dbusNext() {
@@ -329,7 +348,7 @@ class FakeBluez {
   }
 }
 
-function makeTransport(fake, overrides = {}) {
+function makeTransport(fake, overrides = {}, dependencies = {}) {
   return createTransport({
     id: 'hello-fairy-light',
     address: ADDRESS,
@@ -344,7 +363,7 @@ function makeTransport(fake, overrides = {}) {
     idleDisconnectMs: 0,
     releaseWaitMs: 0,
     ...overrides,
-  }, { dbusNext: fake.dbusNext() });
+  }, { dbusNext: fake.dbusNext(), ...dependencies });
 }
 
 test('protocol encodes the fixed power/status vectors and reads preset status only', () => {
@@ -1071,4 +1090,100 @@ test('idle timeout disconnects only this GATT device and leaves adapter discover
   await transport.refresh();
   assert.equal(fake.calls.connects, 2);
   await transport.close();
+});
+
+test('connect phases are logged as durations only, without addresses or paths', async () => {
+  const fake = new FakeBluez();
+  const lines = [];
+  const transport = makeTransport(fake, {}, { log: (line) => lines.push(line) });
+  await transport.refresh();
+
+  const text = lines.join('\n');
+  for (const phase of ['discovery', 'connect:', 'services resolved', 'notify started', 'connect total']) {
+    assert.ok(text.includes(phase), `missing phase ${phase}: ${text}`);
+  }
+  assert.ok(lines.every((line) => /^BLE [a-z ()]+:? ?\d* ?(ms)?/.test(line)));
+  assert.equal(text.includes(ADDRESS), false);
+  assert.equal(text.includes('dev_'), false);
+  await transport.close();
+});
+
+test('a throwing debug logger never affects a request', async () => {
+  const fake = new FakeBluez();
+  const transport = makeTransport(fake, {}, { log: () => { throw new Error('log failed'); } });
+  assert.equal((await transport.refresh()).available, true);
+  await transport.close();
+});
+
+test('a cold connect reads the BlueZ object tree only four times', async () => {
+  const fake = new FakeBluez();
+  const transport = makeTransport(fake);
+  await transport.refresh();
+  // initial, the scan that sees the target, the pre-Connect recheck, services resolved.
+  assert.equal(fake.managedObjectReads, 4);
+  await transport.close();
+});
+
+test('discovery ends as soon as the target signals, not at the next poll', async () => {
+  const fake = new FakeBluez();
+  fake.discoverAfterMs = 60;
+  const transport = makeTransport(fake, { discoveryPollMs: 2000, scanTimeoutMs: 4000 });
+  const startedAt = Date.now();
+  await transport.refresh();
+  assert.ok(Date.now() - startedAt < 1000, 'waited for a poll instead of the signal');
+  assert.equal(fake.calls.stops, 1);
+  await transport.close();
+});
+
+test('services resolution wakes on the ServicesResolved signal instead of the poll', async () => {
+  const fake = new FakeBluez();
+  fake.servicesDelayMs = 40;
+  const lines = [];
+  const transport = makeTransport(fake, { connectTimeoutMs: 2000 }, { log: (line) => lines.push(line) });
+  await transport.refresh();
+  const line = lines.find((entry) => entry.startsWith('BLE services resolved'));
+  const elapsed = Number(/(\d+) ms/.exec(line)[1]);
+  assert.ok(elapsed < 200, `services took ${elapsed} ms, expected the signal (about 40 ms) not the 250 ms poll`);
+  await transport.close();
+});
+
+test('a fast Connect abort is retried once and the command succeeds', async () => {
+  const fake = new FakeBluez();
+  fake.connectErrors = [new DBusError('org.bluez.Error.Failed', 'Software caused connection abort')];
+  const transport = makeTransport(fake, { connectRetryDelayMs: 0 });
+  const result = await transport.command({ on: true });
+  assert.equal(result.on, true);
+  assert.equal(fake.calls.connects, 2);
+  assert.equal(fake.calls.disconnects, 1, 'only the idle disconnect after the command; the failed Connect needs none');
+  await transport.close();
+});
+
+test('a Connect abort that repeats fails after the single retry', async () => {
+  const fake = new FakeBluez();
+  fake.connectErrors = [
+    new DBusError('org.bluez.Error.Failed', 'le-connection-abort-by-local'),
+    new DBusError('org.bluez.Error.Failed', 'le-connection-abort-by-local'),
+    new DBusError('org.bluez.Error.Failed', 'le-connection-abort-by-local'),
+  ];
+  const transport = makeTransport(fake, { connectRetryDelayMs: 0 });
+  await assert.rejects(transport.command({ on: true }));
+  assert.equal(fake.calls.connects, 2);
+  assert.equal(fake.calls.writes.length, 0);
+  await transport.close();
+});
+
+test('other Connect failures and short request budgets are not retried', async () => {
+  const other = new FakeBluez();
+  other.connectErrors = [new DBusError('org.bluez.Error.Failed', 'Operation already in progress')];
+  const first = makeTransport(other, { connectRetryDelayMs: 0 });
+  await assert.rejects(first.command({ on: true }));
+  assert.equal(other.calls.connects, 1);
+  await first.close();
+
+  const tight = new FakeBluez();
+  tight.connectErrors = [new DBusError('org.bluez.Error.Failed', 'Software caused connection abort')];
+  const second = makeTransport(tight, { connectRetryDelayMs: 0, operationTimeoutMs: 1400 });
+  await assert.rejects(second.command({ on: true }));
+  assert.equal(tight.calls.connects, 1);
+  await second.close();
 });
