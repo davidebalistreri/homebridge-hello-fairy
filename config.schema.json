@@ -1,0 +1,51 @@
+{
+  "pluginAlias": "HelloFairy",
+  "pluginType": "platform",
+  "singular": true,
+  "headerDisplay": "Configure one compatible Hello Fairy BLE light. The accessory name is read from the device. Brightness is opt-in and should only be enabled for a verified preset profile.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "platform": {
+        "type": "string",
+        "enum": [
+          "HelloFairy"
+        ],
+        "default": "HelloFairy"
+      },
+      "enabled": {
+        "type": "boolean",
+        "title": "Enable accessory",
+        "default": false
+      },
+      "id": {
+        "type": "string",
+        "title": "Stable logical ID",
+        "pattern": "^[A-Za-z0-9._-]{1,64}$",
+        "required": true,
+        "description": "Keep this unchanged when renaming, or HomeKit will see a new accessory."
+      },
+      "address": {
+        "type": "string",
+        "title": "BLE address",
+        "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$",
+        "required": true
+      },
+      "brightnessEnabled": {
+        "type": "boolean",
+        "title": "Enable preset brightness",
+        "default": false
+      },
+      "busAddress": {
+        "type": "string",
+        "title": "Optional D-Bus address",
+        "pattern": "^unix:"
+      },
+      "adapter": {
+        "type": "string",
+        "title": "Optional Bluetooth adapter",
+        "pattern": "^(hci[0-9]+|/org/bluez/hci[0-9]+)$"
+      }
+    }
+  }
+}

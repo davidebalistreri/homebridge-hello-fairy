@@ -1,0 +1,413 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { HAP_OPERATION_TIMEOUT_MS, sanitizeName } = require('../lib/accessory');
+const register = require('../index');
+const { validatePlatformConfig } = require('../lib/platform');
+const {
+  C,
+  FakePlatformAccessory,
+  TEST_ADDRESS,
+  createApi,
+  createHarness,
+  createTransport,
+  lightSnapshot,
+} = require('./hap-fixture');
+
+test('Config UI schema alias matches registered Homebridge platform name', () => {
+  const schema = JSON.parse(readFileSync(join(__dirname, '..', 'config.schema.json'), 'utf8'));
+  const api = createApi();
+  register(api);
+
+  assert.equal(schema.pluginAlias, api.registered[1]);
+  assert.deepEqual(schema.schema.properties.platform.enum, [api.registered[1]]);
+});
+
+test('HomeKit getter and setter budget is capped at eight seconds', () => {
+  assert.equal(HAP_OPERATION_TIMEOUT_MS, 8000);
+});
+
+test('dynamic platform registers a stable single light and keeps brightness opt-in', async () => {
+  const first = createHarness();
+  const renamed = createHarness({ config: { name: 'Ignored legacy name' } });
+  await Promise.all([first.handler.ready, renamed.handler.ready]);
+
+  assert.equal(first.api.registered[0], 'homebridge-hello-fairy');
+  assert.equal(first.api.registered[1], 'HelloFairy');
+  assert.equal(first.api.registered[3], true);
+  assert.equal(first.accessory.UUID, 'uuid:homebridge-hello-fairy:lights-main');
+  assert.equal(first.accessory.UUID, renamed.accessory.UUID);
+  assert.equal(first.accessory.displayName, 'Hello Fairy');
+  assert.equal(renamed.accessory.displayName, 'Hello Fairy');
+  assert.equal(first.handler.service.constructor.name, 'FakeLightbulb');
+  assert.equal(first.handler.service.characteristics.has(C.On), true);
+  assert.equal(first.handler.service.characteristics.has(C.Brightness), false);
+  assert.equal(first.handler.service.characteristics.has(C.Hue), false);
+  assert.equal(first.handler.service.characteristics.has(C.Saturation), false);
+  assert.deepEqual(first.factoryCalls[0], {
+    enabled: true,
+    id: 'lights-main',
+    address: TEST_ADDRESS,
+    brightnessEnabled: false,
+  });
+});
+
+test('disabling brightness removes its cached characteristic and value', async () => {
+  const previouslyEnabled = createHarness({ config: { brightnessEnabled: true } });
+  await previouslyEnabled.handler.ready;
+  assert.equal(previouslyEnabled.handler.service.characteristics.has(C.Brightness), true);
+  assert.equal(previouslyEnabled.handler.service.values.get(C.Brightness), 42);
+
+  const restored = createHarness({
+    config: { brightnessEnabled: false },
+    restored: [previouslyEnabled.accessory],
+  });
+  await restored.handler.ready;
+
+  assert.equal(restored.accessory, previouslyEnabled.accessory);
+  assert.equal(restored.handler.service.characteristics.has(C.Brightness), false);
+  assert.equal(restored.handler.service.values.has(C.Brightness), false);
+  assert.equal(restored.handler.service.characteristics.has(C.On), true);
+
+  await previouslyEnabled.platform.close();
+  await restored.platform.close();
+});
+
+test('disabled platform unregisters only its own cached accessories and creates no transport', () => {
+  const api = createApi();
+  register(api);
+  const owned = new FakePlatformAccessory('Old', 'uuid:old');
+  owned.context.helloFairy = { plugin: 'homebridge-hello-fairy', id: 'old' };
+  const unrelated = new FakePlatformAccessory('Other', 'uuid:other');
+  unrelated.context.otherPlugin = true;
+  const createTransportCalls = [];
+  const platform = new api.registered[2](
+    () => {},
+    { enabled: false },
+    api,
+    { createTransport: (config) => createTransportCalls.push(config) },
+  );
+  platform.configureAccessory(owned);
+  platform.configureAccessory(unrelated);
+  api.emit('didFinishLaunching');
+
+  assert.deepEqual(api.unregisteredAccessories, [owned]);
+  assert.equal(platform.cachedAccessories.has(unrelated.UUID), true);
+  assert.deepEqual(createTransportCalls, []);
+});
+
+test('invalid config is logged without crashing or dropping cached accessories', () => {
+  const api = createApi();
+  register(api);
+  const owned = new FakePlatformAccessory('Old', 'uuid:old');
+  owned.context.helloFairy = { plugin: 'homebridge-hello-fairy', id: 'old' };
+  const errors = [];
+  const log = Object.assign(() => {}, { error: (message) => errors.push(message) });
+  const createTransportCalls = [];
+  const platform = new api.registered[2](
+    log,
+    { enabled: true, id: 'lamp', name: 'Lamp', address: 'not-a-mac' },
+    api,
+    { createTransport: (config) => createTransportCalls.push(config) },
+  );
+  platform.configureAccessory(owned);
+  api.emit('didFinishLaunching');
+
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /Invalid configuration/);
+  assert.deepEqual(api.unregisteredAccessories, []);
+  assert.deepEqual(api.registeredAccessories, []);
+  assert.deepEqual(createTransportCalls, []);
+});
+
+test('a new accessory is published with the name reported by the controller', async () => {
+  const transport = createTransport(lightSnapshot({ on: false }));
+  let deviceName = null;
+  transport.refresh = async () => {
+    transport.calls.push({ method: 'refresh' });
+    deviceName = 'Hello Fairy-1A2B';
+    return transport.getCurrent();
+  };
+  transport.getDeviceName = () => deviceName;
+  const harness = createHarness({ transport });
+
+  assert.deepEqual(harness.api.registeredAccessories, []);
+  await harness.platform.ready;
+
+  assert.deepEqual(harness.api.registeredAccessories, [harness.accessory]);
+  assert.equal(harness.accessory.displayName, 'Hello Fairy-1A2B');
+  assert.equal(harness.handler.service.values.get(C.Name), 'Hello Fairy-1A2B');
+  assert.equal(harness.accessory.context.helloFairy.deviceName, 'Hello Fairy-1A2B');
+  assert.deepEqual(transport.calls.filter((call) => call.method === 'command'), []);
+
+  deviceName = 'Renamed on device';
+  harness.handler.applySnapshot(transport.getCurrent());
+  assert.equal(harness.accessory.displayName, 'Renamed on device');
+  assert.deepEqual(harness.api.updatedAccessories, [harness.accessory]);
+});
+
+test('an unreachable controller still publishes the accessory with the default name', async () => {
+  const transport = createTransport(lightSnapshot());
+  transport.refresh = async () => { throw new Error('out of range'); };
+  transport.getDeviceName = () => null;
+  const harness = createHarness({ transport });
+  await harness.platform.ready;
+
+  assert.deepEqual(harness.api.registeredAccessories, [harness.accessory]);
+  assert.equal(harness.accessory.displayName, 'Hello Fairy');
+});
+
+test('device names are sanitized for HomeKit', () => {
+  assert.equal(sanitizeName('  _Hello Fairy #2!  '), 'Hello Fairy 2');
+  assert.equal(sanitizeName('\u0000***'), null);
+  assert.equal(sanitizeName(42), null);
+});
+
+test('config validates BLE identity and defaults brightness to disabled', () => {
+  const config = validatePlatformConfig({
+    enabled: true,
+    id: 'stairs-main',
+    name: 'Stairs',
+    address: TEST_ADDRESS.toLowerCase(),
+  });
+  assert.equal(config.brightnessEnabled, false);
+  assert.equal(config.address, TEST_ADDRESS.toLowerCase());
+  assert.equal(config.busAddress, undefined);
+  assert.equal(config.adapter, undefined);
+
+  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'bad/id', name: 'Lamp', address: TEST_ADDRESS }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', name: 'Lamp', address: 'not-a-mac' }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', name: 'Lamp', address: TEST_ADDRESS, brightnessEnabled: 'yes' }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', name: 'Lamp', address: TEST_ADDRESS, busAddress: 'tcp:host=localhost' }));
+  assert.throws(() => validatePlatformConfig({ enabled: true, id: 'lamp', name: 'Lamp', address: TEST_ADDRESS, adapter: 'hci' }));
+});
+
+test('startup reads the transport cache without issuing an ON or other command', async () => {
+  const transport = createTransport(lightSnapshot({ on: false }));
+  const harness = createHarness({ transport });
+  await harness.handler.ready;
+
+  assert.deepEqual(transport.calls.map((call) => call.method), ['getLight']);
+  assert.equal(harness.handler.service.values.get(C.On), false);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), true);
+});
+
+test('stale getter performs one throttled refresh and does not write controls', async () => {
+  let clock = Date.now();
+  const oldSnapshot = lightSnapshot({ observed_at: new Date(clock - 180000).toISOString() });
+  const freshSnapshot = lightSnapshot({ on: false, observed_at: new Date(clock).toISOString() });
+  const transport = createTransport(oldSnapshot, { refresh: async () => freshSnapshot });
+  const harness = createHarness({ transport, now: () => clock });
+  await harness.handler.ready;
+  assert.equal(harness.handler.service.values.get(C.StatusActive), false);
+
+  const value = await harness.handler.service.characteristics.get(C.On).getter();
+  assert.equal(value, false);
+  assert.deepEqual(transport.calls.map((call) => call.method), ['getLight', 'refresh']);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), true);
+
+  clock += 100;
+  await harness.handler.service.characteristics.get(C.On).getter();
+  assert.equal(transport.calls.filter((call) => call.method === 'refresh').length, 1);
+});
+
+test('On writes are FIFO, verified from returned snapshots, and never retried', async () => {
+  let releaseFirst;
+  const firstCommand = new Promise((resolve) => { releaseFirst = resolve; });
+  const transport = createTransport(lightSnapshot(), {
+    command: async (command, current, setCurrent) => {
+      if (command.on === false) await firstCommand;
+      const next = { ...current, on: command.on, observed_at: new Date().toISOString() };
+      setCurrent(next);
+      return next;
+    },
+  });
+  const harness = createHarness({ transport });
+  await harness.handler.ready;
+  const setter = harness.handler.service.characteristics.get(C.On).setter;
+  const off = setter(false);
+  const on = setter(true);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(
+    transport.calls.filter((call) => call.method === 'command').map((call) => call.command),
+    [{ on: false }],
+  );
+  releaseFirst();
+  await Promise.all([off, on]);
+  assert.deepEqual(
+    transport.calls.filter((call) => call.method === 'command').map((call) => call.command),
+    [{ on: false }, { on: true }],
+  );
+});
+
+test('HAP deadline aborts queued work and prevents a late write', async () => {
+  let signalAtFirstCommand;
+  let reportFirstStarted;
+  const firstStarted = new Promise((resolve) => { reportFirstStarted = resolve; });
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+  const writes = [];
+  const transport = createTransport(lightSnapshot(), {
+    command: async (command, current, setCurrent, { signal }) => {
+      if (command.on === false) {
+        signalAtFirstCommand = signal;
+        reportFirstStarted();
+        await firstGate;
+      }
+      if (signal.aborted) throw signal.reason || new Error('cancelled before GATT write');
+      writes.push(command);
+      const next = { ...current, on: command.on, observed_at: new Date().toISOString() };
+      setCurrent(next);
+      return next;
+    },
+  });
+  const harness = createHarness({ transport, hapTimeoutMs: 20 });
+  await harness.handler.ready;
+
+  const setter = harness.handler.service.characteristics.get(C.On).setter;
+  const first = setter(false);
+  await firstStarted;
+  const queued = setter(true);
+  await Promise.all([
+    assert.rejects(first),
+    assert.rejects(queued),
+  ]);
+  assert.equal(signalAtFirstCommand.aborted, true);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), false);
+  assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.GENERAL_FAULT);
+
+  releaseFirst();
+  await harness.handler.operationQueue;
+  assert.deepEqual(writes, []);
+  assert.deepEqual(
+    transport.calls.filter((call) => call.method === 'command').map((call) => call.command),
+    [{ on: false }],
+  );
+});
+
+test('uncertain command error is faulted without retrying or reading back', async () => {
+  const transport = createTransport(lightSnapshot(), {
+    command: async (command, current, setCurrent) => {
+      const next = { ...current, on: command.on, observed_at: new Date().toISOString() };
+      setCurrent(next);
+      throw new Error('transport detail must not reach HomeKit');
+    },
+  });
+  const harness = createHarness({ transport });
+  await harness.handler.ready;
+
+  await assert.rejects(harness.handler.service.characteristics.get(C.On).setter(false));
+  assert.equal(transport.calls.filter((call) => call.method === 'command').length, 1);
+  assert.equal(transport.calls.filter((call) => call.method === 'getLight').length, 1);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), false);
+  assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.GENERAL_FAULT);
+});
+
+test('mismatched command snapshot fails without a second command', async () => {
+  const transport = createTransport(lightSnapshot(), {
+    command: async (_command, current) => current,
+  });
+  const harness = createHarness({ transport });
+  await harness.handler.ready;
+
+  await assert.rejects(harness.handler.service.characteristics.get(C.On).setter(false));
+  assert.equal(transport.calls.filter((call) => call.method === 'command').length, 1);
+});
+
+test('brightness is opt-in; setter delegates preset pre-read and never writes in color mode', async () => {
+  let presetState = lightSnapshot({ mode: 'preset', brightness: 30 });
+  let presetReads = 0;
+  const presetWrites = [];
+  const unknownCacheTransport = createTransport(null, {
+    command: async (command, _current, setCurrent) => {
+      if (Object.hasOwn(command, 'on')) {
+        presetWrites.push(command);
+        presetState = { ...presetState, on: command.on, observed_at: new Date().toISOString() };
+        setCurrent(presetState);
+        return presetState;
+      }
+      presetReads += 1;
+      if (presetState.mode !== 'preset') throw new Error('unsupported color mode');
+      presetWrites.push(command);
+      presetState = {
+        ...presetState,
+        brightness: command.brightness,
+        on: true,
+        observed_at: new Date().toISOString(),
+      };
+      setCurrent(presetState);
+      return presetState;
+    },
+  });
+  const preset = createHarness({
+    config: { brightnessEnabled: true },
+    snapshot: null,
+    transport: unknownCacheTransport,
+  });
+  await preset.handler.ready;
+  const setter = preset.handler.service.characteristics.get(C.Brightness).setter;
+  await setter(0);
+  await setter(75);
+
+  assert.deepEqual(
+    unknownCacheTransport.calls.map((call) => call.method),
+    ['getLight', 'command', 'command'],
+  );
+  assert.deepEqual(presetWrites, [{ on: false }, { brightness: 75 }]);
+  assert.equal(presetReads, 1);
+  assert.equal(unknownCacheTransport.getCurrent().brightness, 75);
+  assert.equal(unknownCacheTransport.getCurrent().on, true);
+
+  let colorPreReads = 0;
+  const colorWrites = [];
+  const colorTransport = createTransport(lightSnapshot({ mode: 'color', brightness: null }), {
+    command: async (command) => {
+      if (Object.hasOwn(command, 'brightness')) {
+        colorPreReads += 1;
+        throw new Error('brightness is unsupported in color mode');
+      }
+      colorWrites.push(command);
+    },
+  });
+  const color = createHarness({
+    config: { brightnessEnabled: true },
+    snapshot: lightSnapshot({ mode: 'color', brightness: null }),
+    transport: colorTransport,
+  });
+  await color.handler.ready;
+  await assert.rejects(color.handler.service.characteristics.get(C.Brightness).setter(75));
+  assert.equal(colorPreReads, 1);
+  assert.deepEqual(colorWrites, []);
+  assert.equal(color.handler.service.values.get(C.StatusActive), false);
+});
+
+test('failed refresh leaves accessory faulted and respects cooldown', async () => {
+  const old = lightSnapshot({ observed_at: new Date(Date.now() - 180000).toISOString() });
+  let refreshCount = 0;
+  const transport = createTransport(old, {
+    refresh: async () => {
+      refreshCount += 1;
+      throw new Error('private BLE error');
+    },
+  });
+  const harness = createHarness({ transport });
+  await harness.handler.ready;
+
+  await assert.rejects(harness.handler.service.characteristics.get(C.On).getter());
+  await assert.rejects(harness.handler.service.characteristics.get(C.On).getter());
+  assert.equal(refreshCount, 1);
+  assert.equal(harness.handler.service.values.get(C.StatusActive), false);
+  assert.equal(harness.handler.service.values.get(C.StatusFault), C.StatusFault.GENERAL_FAULT);
+});
+
+test('platform shutdown closes the injected transport when supported', async () => {
+  const harness = createHarness();
+  await harness.handler.ready;
+  harness.api.emit('shutdown');
+  await harness.platform.close();
+  assert.equal(harness.transport.calls.filter((call) => call.method === 'close').length, 1);
+});

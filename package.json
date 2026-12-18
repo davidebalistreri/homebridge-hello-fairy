@@ -1,0 +1,44 @@
+{
+  "name": "homebridge-hello-fairy",
+  "displayName": "Homebridge Hello Fairy",
+  "version": "0.1.0",
+  "description": "Local Bluetooth Low Energy integration for compatible Hello Fairy lights",
+  "license": "MIT",
+  "author": "Davide Balistreri",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/davidebalistreri/homebridge-hello-fairy.git"
+  },
+  "bugs": {
+    "url": "https://github.com/davidebalistreri/homebridge-hello-fairy/issues"
+  },
+  "homepage": "https://github.com/davidebalistreri/homebridge-hello-fairy#readme",
+  "main": "index.js",
+  "engines": {
+    "homebridge": "^2.5.1",
+    "node": ">=24.0.0"
+  },
+  "keywords": [
+    "homebridge-plugin",
+    "hello-fairy",
+    "bluetooth",
+    "lightbulb"
+  ],
+  "files": [
+    "index.js",
+    "lib/",
+    "docs/",
+    "config.schema.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@particle/dbus-next": "0.11.4"
+  },
+  "peerDependencies": {
+    "homebridge": ">=2.5.1 <3"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
