@@ -133,7 +133,18 @@ using notifications. Failed or unverified commands are reported as errors and ar
 not blindly repeated. If a write was already sent when a timeout occurred, its
 physical outcome may be uncertain; refresh the state before trying again.
 
-Connections are released after a short idle period. The scan before a connection is
+HomeKit reads are answered from the last known state and never wait for Bluetooth.
+Each refresh costs a connection to the light, so a known state is refreshed only when
+HomeKit reads it and it is older than `refreshMinutes` (10 by default; 0 never
+refreshes a known state). The state also updates after every command. The light
+changes on its own only through its app or remote, so a longer interval is usually
+fine. The accessory reports a fault only after a failed exchange with the light, and
+the log says why.
+
+A connection stays open for `keepConnectedSeconds` after the last exchange (60 by
+default), so consecutive commands answer in well under a second instead of
+reconnecting each time. The light accepts one connection: while the plugin holds it,
+the phone app cannot connect. Set 0 to disconnect at once. The scan before a connection is
 time-limited and filtered for that light's address; BlueZ discovery still uses the
 shared radio.
 A low or intermittent signal can prevent operation within HomeKit's response

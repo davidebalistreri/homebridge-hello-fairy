@@ -337,6 +337,7 @@ function makeTransport(fake, overrides = {}) {
     notifyTimeoutMs: 250,
     operationTimeoutMs: 3000,
     idleDisconnectMs: 0,
+    releaseWaitMs: 0,
     ...overrides,
   }, { dbusNext: fake.dbusNext() });
 }
@@ -428,6 +429,30 @@ test('cached connected Device1 fails closed without discovery, connect, or write
   await assert.rejects(transport.refresh(), ControllerBusyError);
   assert.equal(fake.calls.filters.length, 0);
   assert.equal(fake.calls.starts, 0);
+  assert.equal(fake.calls.connects, 0);
+  assert.equal(fake.calls.writes.length, 0);
+  await transport.close();
+});
+
+test('a link that is still closing is awaited before connecting', async () => {
+  const fake = new FakeBluez({ cachedDevice: true, initiallyConnected: true });
+  const transport = makeTransport(fake, { releaseWaitMs: 2000 });
+  setTimeout(() => {
+    fake.connected = false;
+    fake.servicesResolved = false;
+  }, 300);
+
+  const snapshot = await transport.refresh();
+  assert.equal(snapshot.available, true);
+  assert.equal(fake.calls.connects, 1);
+  await transport.close();
+});
+
+test('a link held by another client stays busy after the release wait', async () => {
+  const fake = new FakeBluez({ cachedDevice: true, initiallyConnected: true });
+  const transport = makeTransport(fake, { releaseWaitMs: 300 });
+
+  await assert.rejects(transport.refresh(), ControllerBusyError);
   assert.equal(fake.calls.connects, 0);
   assert.equal(fake.calls.writes.length, 0);
   await transport.close();
@@ -605,13 +630,16 @@ test('aborting after Connect succeeds but before its post-check still disconnect
   await transport.close();
 });
 
-test('BLE Connect timeout defaults to five seconds', async () => {
+test('BLE timing defaults keep a slow link usable', async () => {
   const transport = createTransport({
     id: 'hello-fairy-light',
     address: ADDRESS,
     brightnessEnabled: false,
   });
-  assert.equal(transport.config.connectTimeoutMs, 5000);
+  assert.equal(transport.config.connectTimeoutMs, 7000);
+  assert.equal(transport.config.operationTimeoutMs, 9000);
+  assert.equal(transport.config.idleDisconnectMs, 60000);
+  assert.equal(transport.config.releaseWaitMs, 3000);
   await transport.close();
 });
 

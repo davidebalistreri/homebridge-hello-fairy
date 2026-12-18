@@ -90,6 +90,22 @@
           }
         }
       },
+      "refreshMinutes": {
+        "type": "integer",
+        "title": "State refresh (minutes)",
+        "description": "HomeKit is answered from the last known state. When it is older than this, the next HomeKit read refreshes it with one Bluetooth connection. 0 never refreshes a known state.",
+        "default": 10,
+        "minimum": 0,
+        "maximum": 1440
+      },
+      "keepConnectedSeconds": {
+        "type": "integer",
+        "title": "Keep the connection open (seconds)",
+        "description": "How long a light stays connected after the last command. The phone app cannot connect while the plugin holds the light. 0 disconnects at once.",
+        "default": 60,
+        "minimum": 0,
+        "maximum": 600
+      },
       "busAddress": {
         "type": "string",
         "title": "Optional D-Bus address",
@@ -113,6 +129,8 @@
       "items": [
         "discoveryIntervalMinutes",
         "minRssi",
+        "refreshMinutes",
+        "keepConnectedSeconds",
         "busAddress",
         "adapter"
       ]

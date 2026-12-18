@@ -193,6 +193,7 @@ function createHarness({
   hapTimeoutMs,
   scanResults = [],
   createScanner,
+  log = { warn() {} },
 } = {}) {
   const api = createApi();
   register(api);
@@ -202,7 +203,7 @@ function createHarness({
     return transport;
   });
   const platform = new api.registered[2](
-    { warn() {} },
+    log,
     {
       enabled: true,
       id: 'lights-main',
