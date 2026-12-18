@@ -149,9 +149,10 @@ time-limited and filtered for that light's address; BlueZ discovery still uses t
 shared radio.
 A low or intermittent signal can prevent operation within HomeKit's response
 deadline. Other Bluetooth services must be checked after sharing an adapter.
-If a connection attempt times out, its outcome can remain unknown: the plugin
-blocks further commands until it can safely check the controller again. A late
-connection may need manual investigation if the D-Bus reply never arrives.
+BlueZ keeps a link open after the process that opened it exits, for example
+across a Homebridge restart. When the link is still open after a short wait, the
+plugin reuses it instead of reporting the light busy. Do not let another service
+control the same light on the same adapter.
 
 An invalid configuration is logged and the plugin stays idle without removing the
 cached accessories, so HomeKit automations survive a configuration mistake. A failed

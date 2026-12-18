@@ -422,15 +422,16 @@ test('cached disconnected Device1 connects directly without discovery or RSSI', 
   await transport.close();
 });
 
-test('cached connected Device1 fails closed without discovery, connect, or writes', async () => {
+test('a link left open by an earlier process is reused without a new Connect', async () => {
   const fake = new FakeBluez({ cachedDevice: true, initiallyConnected: true });
   const transport = makeTransport(fake);
 
-  await assert.rejects(transport.refresh(), ControllerBusyError);
+  const snapshot = await transport.refresh();
+  assert.equal(snapshot.available, true);
   assert.equal(fake.calls.filters.length, 0);
   assert.equal(fake.calls.starts, 0);
   assert.equal(fake.calls.connects, 0);
-  assert.equal(fake.calls.writes.length, 0);
+  assert.equal(fake.calls.writes.length, 1);
   await transport.close();
 });
 
@@ -445,16 +446,6 @@ test('a link that is still closing is awaited before connecting', async () => {
   const snapshot = await transport.refresh();
   assert.equal(snapshot.available, true);
   assert.equal(fake.calls.connects, 1);
-  await transport.close();
-});
-
-test('a link held by another client stays busy after the release wait', async () => {
-  const fake = new FakeBluez({ cachedDevice: true, initiallyConnected: true });
-  const transport = makeTransport(fake, { releaseWaitMs: 300 });
-
-  await assert.rejects(transport.refresh(), ControllerBusyError);
-  assert.equal(fake.calls.connects, 0);
-  assert.equal(fake.calls.writes.length, 0);
   await transport.close();
 });
 
@@ -482,7 +473,7 @@ test('failed direct Connect for a cached Device1 does not fall back to discovery
   await transport.close();
 });
 
-test('ambiguous Connect leaves a possible residual session and blocks writes until state is known', async () => {
+test('ambiguous Connect leaves a residual session that the owner later reuses', async () => {
   const fake = new FakeBluez({ cachedDevice: true, failConnect: true, connectFailsAfterConnecting: true });
   const transport = makeTransport(fake);
   const competingFake = new FakeBluez();
@@ -498,10 +489,10 @@ test('ambiguous Connect leaves a possible residual session and blocks writes unt
   await assert.rejects(competingTransport.refresh(), ControllerBusyError);
   assert.equal(competingFake.calls.busOptions.length, 0);
 
-  await assert.rejects(transport.refresh(), ControllerBusyError);
+  const snapshot = await transport.refresh();
+  assert.equal(snapshot.available, true);
   assert.equal(fake.calls.connects, 1);
-  assert.equal(fake.calls.disconnects, 0);
-  assert.equal(fake.calls.writes.length, 0);
+  assert.equal(fake.calls.writes.length, 1);
   await transport.close();
   await competingTransport.close();
 });
@@ -604,12 +595,13 @@ test('an unresolved Connect keeps the controller locked after bounded cleanup an
   assert.equal(fake.calls.disconnects, 0);
   assert.equal(fake.calls.writes.length, 0);
 
+  // Once ownership is released, a link left open in BlueZ is reused, not reopened.
   competingFake.cachedDevice = true;
   competingFake.connected = true;
   competingFake.servicesResolved = true;
-  await assert.rejects(competingTransport.refresh(), ControllerBusyError);
+  await competingTransport.refresh();
   assert.equal(competingFake.calls.connects, 0);
-  assert.equal(competingFake.calls.writes.length, 0);
+  assert.equal(competingFake.calls.writes.length, 1);
   await competingTransport.close();
 });
 
