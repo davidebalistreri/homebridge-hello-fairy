@@ -90,6 +90,14 @@
           }
         }
       },
+      "refreshMinutes": {
+        "type": "integer",
+        "title": "Check the real state every (minutes)",
+        "description": "Every light is read once per interval to pick up changes made outside HomeKit. Each check is a short connection and the light may pause briefly. 0 turns the check off; values are kept between 15 and 1440.",
+        "default": 60,
+        "minimum": 0,
+        "maximum": 1440
+      },
       "keepConnectedSeconds": {
         "type": "integer",
         "title": "Keep the connection open (seconds)",
@@ -131,6 +139,7 @@
       "items": [
         "discoveryIntervalMinutes",
         "minRssi",
+        "refreshMinutes",
         "keepConnectedSeconds",
         "busAddress",
         "adapter"

@@ -193,11 +193,21 @@ If a write was already sent when a timeout occurred, its physical outcome may be
 uncertain; check the light before trying again.
 
 HomeKit reads are always answered from the remembered state and never wait for
-Bluetooth: the plugin connects to a light only to deliver a command, because a
-connection makes the light flicker for a few seconds. It assumes nothing else changes
-the light, so there is no periodic refresh (`refreshMinutes` from earlier versions is
-ignored). The state is updated after every confirmed command. The accessory reports a
+Bluetooth: the plugin connects to a light to deliver a command, and otherwise only for
+a rare check of its real state (see below), because a connection makes the light
+flicker for a few seconds. The state is updated after every confirmed command and every
+check. The accessory reports a
 fault only after a failed delivery, and the next successful one clears it.
+
+`refreshMinutes` (default 60, 0 turns it off, otherwise kept between 15 and 1440) sets
+how often each light is read to pick up changes made outside HomeKit, for example with
+the phone app or the remote. The first check runs one interval after Homebridge
+starts, never at startup, and each one is spread by up to 10% so lights do not connect
+together. A check is one short connection per light, closed right after the read, so
+the light may pause briefly and the phone app is not blocked. It is skipped while a
+command is pending or the link is already open. A failed check is only logged at debug
+level (one warning after three in a row); it changes nothing and never marks the
+accessory as faulty.
 
 A connection stays open for `keepConnectedSeconds` after the last exchange (60 by
 default), so consecutive commands answer in well under a second instead of

@@ -217,16 +217,24 @@ function discoveryHarness({ config = {}, scanResults = [], restored = [] } = {})
   return { api, info, platform, scanner, transports };
 }
 
-test('connection timing is validated and refreshMinutes is silently ignored', () => {
+test('connection timing is validated and refreshMinutes is defaulted, disabled or clamped', () => {
   const defaults = validatePlatformConfig({ enabled: true });
   assert.equal(defaults.keepConnectedSeconds, 60);
-  assert.equal('refreshMinutes' in defaults, false);
-  const custom = validatePlatformConfig({ enabled: true, keepConnectedSeconds: 0, refreshMinutes: -1 });
+  assert.equal(defaults.refreshMinutes, 60);
+  const refresh = (value) => validatePlatformConfig({ enabled: true, refreshMinutes: value }).refreshMinutes;
+  assert.equal(refresh(0), 0);
+  assert.equal(refresh(-1), 0);
+  assert.equal(refresh(5), 15);
+  assert.equal(refresh(90), 90);
+  assert.equal(refresh(100000), 1440);
+  assert.throws(() => validatePlatformConfig({ enabled: true, refreshMinutes: 'soon' }), /refreshMinutes/);
+  const custom = validatePlatformConfig({ enabled: true, keepConnectedSeconds: 0 });
   assert.equal(custom.keepConnectedSeconds, 0);
-  assert.equal('refreshMinutes' in custom, false);
   assert.throws(() => validatePlatformConfig({ enabled: true, keepConnectedSeconds: 601 }), /keepConnectedSeconds/);
   const schema = JSON.parse(readFileSync(join(__dirname, '..', 'config.schema.json'), 'utf8'));
-  assert.equal('refreshMinutes' in schema.schema.properties, false);
+  assert.equal(schema.schema.properties.refreshMinutes.default, 60);
+  assert.equal(schema.schema.properties.refreshMinutes.minimum, 0);
+  assert.equal(schema.schema.properties.refreshMinutes.maximum, 1440);
 });
 
 test('discovery publishes every Hello Fairy found with its advertised name, without connecting', async () => {
@@ -939,4 +947,177 @@ test('platform shutdown aborts an in-flight discovery scan', async () => {
   harness.api.emit('shutdown');
   await harness.platform.close();
   assert.equal(scanSignal.aborted, true);
+});
+
+// Periodic state check. Only setTimeout is faked; promises run for real.
+const HOUR = 3600000;
+const flush = async () => { for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+const refreshesOf = (transport) => transport.calls.filter((call) => call.method === 'refresh');
+
+function checkHarness(context, { transport, config = {}, log } = {}) {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const chosen = transport || createTransport(lightSnapshot({ on: false, brightness: 30 }));
+  const harness = createHarness({ transport: chosen, config: { brightnessEnabled: true, ...config }, log });
+  return { ...harness, transport: chosen };
+}
+
+test('the first state check comes one interval after startup, then repeats', async (context) => {
+  const { handler, transport } = checkHarness(context);
+  await flush();
+  assert.equal(refreshesOf(transport).length, 0, 'nothing at startup');
+  context.mock.timers.tick(HOUR - 1);
+  await flush();
+  assert.equal(refreshesOf(transport).length, 0, 'not before one interval');
+  context.mock.timers.tick(HOUR / 10 + 1);
+  await flush();
+  assert.equal(refreshesOf(transport).length, 1);
+  assert.equal(refreshesOf(transport)[0].method, 'refresh');
+  context.mock.timers.tick(HOUR * 2);
+  await flush();
+  assert.equal(refreshesOf(transport).length, 2, 'rescheduled after a check');
+  await handler.close();
+});
+
+test('the state check is disabled with refreshMinutes 0', async (context) => {
+  const { handler, transport } = checkHarness(context, { config: { refreshMinutes: 0 } });
+  context.mock.timers.tick(HOUR * 48);
+  await flush();
+  assert.equal(refreshesOf(transport).length, 0);
+  assert.equal(handler.refreshTimer, null);
+});
+
+test('the state check asks the transport to disconnect right after reading', async (context) => {
+  let seen;
+  const transport = createTransport(lightSnapshot(), { refresh: (current, options) => { seen = options; return current; } });
+  const { handler } = checkHarness(context, { transport });
+  context.mock.timers.tick(HOUR * 2);
+  await flush();
+  assert.equal(seen.disconnectAfter, true);
+  await handler.close();
+});
+
+test('the state check is skipped while a command is in flight or the link is open', async (context) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const transport = createTransport(lightSnapshot({ on: false }), {
+    command: async (command, current, setCurrent) => {
+      await gate;
+      const next = { ...current, on: command.on, observed_at: new Date().toISOString() };
+      setCurrent(next);
+      return next;
+    },
+  });
+  const { handler } = checkHarness(context, { transport });
+  handler.service.characteristics.get(C.On).setter(true);
+  await flush();
+  context.mock.timers.tick(HOUR * 2);
+  await flush();
+  assert.equal(refreshesOf(transport).length, 0, 'skipped while delivering');
+  assert.notEqual(handler.refreshTimer, null, 'rescheduled after the skip');
+  release();
+  await settle(handler);
+
+  transport.isConnected = () => true;
+  context.mock.timers.tick(HOUR * 2);
+  await flush();
+  assert.equal(refreshesOf(transport).length, 0, 'skipped while connected');
+
+  transport.isConnected = () => false;
+  context.mock.timers.tick(HOUR * 2);
+  await flush();
+  assert.equal(refreshesOf(transport).length, 1);
+  await handler.close();
+});
+
+test('a successful state check updates the cache and characteristics and clears the fault', async (context) => {
+  const transport = createTransport(lightSnapshot({ on: false, brightness: 30 }), {
+    refresh: (current) => ({ ...current, on: true, brightness: 80, observed_at: new Date().toISOString() }),
+  });
+  const { accessory, handler } = checkHarness(context, { transport });
+  handler.markUnavailable(new Error('earlier failure'));
+  assert.equal(handler.service.values.get(C.StatusFault), 1);
+
+  context.mock.timers.tick(HOUR * 2);
+  await flush();
+  assert.equal(handler.service.values.get(C.On), true);
+  assert.equal(handler.service.values.get(C.Brightness), 80);
+  assert.equal(handler.service.values.get(C.StatusFault), 0);
+  assert.equal(handler.service.values.get(C.StatusActive), true);
+  assert.equal(accessory.context.helloFairy.state.on, true);
+  assert.equal(accessory.context.helloFairy.state.brightness, 80);
+  await handler.close();
+});
+
+test('a failed state check keeps the state, sets no fault and warns once after repeated failures', async (context) => {
+  const transport = createTransport(lightSnapshot({ on: true, brightness: 55 }), {
+    refresh: () => { throw new Error('connection failed'); },
+  });
+  const { warnings, log } = warnLog();
+  const debug = [];
+  log.debug = (message) => debug.push(message);
+  const { accessory, handler } = checkHarness(context, { transport, log });
+  handler.restoreState({ on: true, brightness: 55, mode: 'preset' });
+  handler.showKnownState();
+
+  for (let i = 0; i < 3; i += 1) {
+    context.mock.timers.tick(HOUR * 2);
+    await flush();
+    assert.equal(warnings.length, i === 2 ? 1 : 0);
+  }
+  assert.equal(refreshesOf(transport).length, 3);
+  assert.equal(handler.service.values.get(C.On), true);
+  assert.equal(handler.service.values.get(C.Brightness), 55);
+  assert.equal(handler.service.values.get(C.StatusFault), 0);
+  assert.equal(handler.isAvailable(), true);
+  assert.equal(accessory.context.helloFairy.state, undefined);
+  assert.ok(debug.some((message) => /state check failed/.test(message)));
+  await handler.close();
+});
+
+test('each state check logs its duration at debug level', async (context) => {
+  const debug = [];
+  const log = () => {};
+  log.debug = (message) => debug.push(message);
+  const { handler } = checkHarness(context, { log });
+  context.mock.timers.tick(HOUR * 2);
+  await flush();
+  assert.ok(debug.some((message) => /state check done in \d+ ms/.test(message)), debug.join('|'));
+  await handler.close();
+});
+
+test('state check timers stop on shutdown and when an accessory is removed', async (context) => {
+  const { api, handler, platform, transport } = checkHarness(context);
+  const timer = handler.refreshTimer;
+  assert.notEqual(timer, null);
+  api.emit('shutdown');
+  await flush();
+  assert.equal(handler.refreshTimer, null);
+  context.mock.timers.tick(HOUR * 5);
+  await flush();
+  assert.equal(refreshesOf(transport).length, 0);
+
+  const second = createHarness({ config: { enabled: true } });
+  assert.notEqual(second.handler.refreshTimer, null);
+  second.platform.unregisterOwnedAccessories([second.accessory]);
+  assert.equal(second.handler.refreshTimer, null);
+  assert.equal(platform.closed, true);
+});
+
+test('state checks of several lights are spread out by jitter', () => {
+  const api = createApi();
+  const delays = [];
+  const original = globalThis.setTimeout;
+  const randoms = [0, 0.5, 0.99];
+  const accessories = randoms.map((value, index) => {
+    const { HelloFairyAccessory } = require('../lib/accessory');
+    const accessory = new FakePlatformAccessory('Hello Fairy', `uuid:${index}`);
+    globalThis.setTimeout = (fn, ms) => { delays.push(ms); return { unref() {} }; };
+    try {
+      return new HelloFairyAccessory(() => {}, { id: 'lights-main', brightnessEnabled: false }, api, {
+        transport: createTransport(lightSnapshot()), accessory, refreshIntervalMs: HOUR, random: () => value,
+      });
+    } finally { globalThis.setTimeout = original; }
+  });
+  assert.equal(accessories.length, 3);
+  assert.deepEqual(delays, [HOUR, HOUR + HOUR * 0.05, HOUR + Math.floor(0.99 * HOUR * 0.1)]);
 });

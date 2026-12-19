@@ -1092,6 +1092,22 @@ test('idle timeout disconnects only this GATT device and leaves adapter discover
   await transport.close();
 });
 
+test('refresh with disconnectAfter closes the link at once and isConnected tracks it', async () => {
+  const fake = new FakeBluez({ initialOn: true });
+  const transport = makeTransport(fake, { idleDisconnectMs: 30000 });
+  assert.equal(transport.isConnected(), false);
+  await transport.refresh();
+  assert.equal(transport.isConnected(), true, 'normal reads keep the link for the idle period');
+  await transport.refresh({ disconnectAfter: true });
+  assert.equal(transport.isConnected(), false);
+  assert.equal(fake.calls.disconnects, 1);
+  await transport.refresh({ disconnectAfter: true });
+  assert.equal(fake.calls.connects, 2);
+  assert.equal(fake.calls.disconnects, 2);
+  assert.equal(fake.calls.writes.length, 3, 'only the three status requests are written');
+  await transport.close();
+});
+
 test('connect phases are logged as durations only, without addresses or paths', async () => {
   const fake = new FakeBluez();
   const lines = [];
