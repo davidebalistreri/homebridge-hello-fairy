@@ -1121,3 +1121,115 @@ test('state checks of several lights are spread out by jitter', () => {
   assert.equal(accessories.length, 3);
   assert.deepEqual(delays, [HOUR, HOUR + HOUR * 0.05, HOUR + Math.floor(0.99 * HOUR * 0.1)]);
 });
+
+// User-visible log lines (info level, no debug mode needed).
+function infoLog() {
+  const info = [];
+  const log = () => {};
+  log.info = (message) => info.push(message);
+  log.warn = () => {};
+  log.debug = () => {};
+  return { log, info };
+}
+
+test('on, brightness and off requests are logged at info with the delivered state', async () => {
+  const { log, info } = infoLog();
+  const transport = createTransport(lightSnapshot({ on: false, brightness: 10 }));
+  const harness = createHarness({ transport, log, config: { brightnessEnabled: true } });
+  await harness.handler.ready;
+  info.length = 0; // drop the startup line
+  const { characteristics } = harness.handler.service;
+
+  characteristics.get(C.On).setter(true);
+  await settle(harness.handler);
+  characteristics.get(C.Brightness).setter(40);
+  await settle(harness.handler);
+  characteristics.get(C.On).setter(false);
+  await settle(harness.handler);
+
+  const lines = info.map((line) => line.replace(/\d+\.\d s/, 'N s'));
+  assert.deepEqual(lines, [
+    'Hello Fairy: turn on requested',
+    'Hello Fairy: now on, brightness 10% (delivered in N s)',
+    'Hello Fairy: brightness 40% requested',
+    'Hello Fairy: now on, brightness 40% (delivered in N s)',
+    'Hello Fairy: turn off requested',
+    'Hello Fairy: now off (delivered in N s)',
+  ]);
+});
+
+test('coalesced requests are each logged but only the delivered target is confirmed once', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let first = true;
+  const transport = createTransport(lightSnapshot({ on: true }), {
+    command: async (command, current, setCurrent) => {
+      if (first) { first = false; await gate; }
+      const next = { ...current, on: command.on, observed_at: new Date().toISOString() };
+      setCurrent(next);
+      return next;
+    },
+  });
+  const { log, info } = infoLog();
+  const harness = createHarness({ transport, log });
+  await harness.handler.ready;
+  const { setter } = harness.handler.service.characteristics.get(C.On);
+
+  setter(false);
+  await new Promise((resolve) => setImmediate(resolve));
+  setter(true);
+  setter(false);
+  setter(true);
+  release();
+  await settle(harness.handler);
+
+  assert.equal(info.filter((line) => /requested/.test(line)).length, 4);
+  const delivered = info.filter((line) => /delivered in/.test(line));
+  assert.equal(delivered.length, 2, 'one for the first target, one for the coalesced latest');
+  assert.match(delivered[1], /now on, brightness 42% \(delivered in \d+\.\d s\)/);
+});
+
+test('a retried delivery logs one info line per retry with the reason', async () => {
+  let failures = 2;
+  const transport = createTransport(lightSnapshot({ on: true }), {
+    command: async (command, current, setCurrent) => {
+      if (failures > 0) {
+        failures -= 1;
+        throw Object.assign(new Error('timed out while connecting'), { uncertain: false });
+      }
+      const next = { ...current, on: command.on, observed_at: new Date().toISOString() };
+      setCurrent(next);
+      return next;
+    },
+  });
+  const { log, info } = infoLog();
+  const harness = createHarness({ transport, log });
+  await harness.handler.ready;
+  harness.handler.service.characteristics.get(C.On).setter(false);
+  await settle(harness.handler);
+
+  assert.deepEqual(info.filter((line) => /retrying/.test(line)), [
+    'Hello Fairy: command failed (timed out while connecting), retrying (1 of 2)',
+    'Hello Fairy: command failed (timed out while connecting), retrying (2 of 2)',
+  ]);
+  assert.equal(info.filter((line) => /delivered in/.test(line)).length, 1);
+});
+
+test('a state check logs a change made outside HomeKit at info and stays quiet when unchanged', async (context) => {
+  const transport = createTransport(lightSnapshot({ on: false, brightness: 15 }));
+  const { log, info } = infoLog();
+  const { handler } = checkHarness(context, { transport, log });
+  handler.restoreState({ on: false, brightness: 15, mode: 'preset' });
+  info.length = 0; // drop the startup line
+
+  context.mock.timers.tick(HOUR * 2);
+  await flush();
+  assert.equal(refreshesOf(transport).length, 1);
+  assert.deepEqual(info, [], 'unchanged state is not logged at info');
+
+  transport.setCurrent(lightSnapshot({ on: true, brightness: 15 }));
+  context.mock.timers.tick(HOUR * 2);
+  await flush();
+  assert.deepEqual(info, ['Hello Fairy: state changed outside HomeKit: off -> on, brightness 15%']);
+  await handler.close();
+});

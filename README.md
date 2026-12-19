@@ -232,6 +232,28 @@ An invalid configuration is logged and the plugin stays idle without removing th
 cached accessories, so HomeKit automations survive a configuration mistake. A failed
 discovery scan is logged and keeps the lights already known.
 
+### What the log shows
+
+Without debug mode the log shows what happens to a light, one short line each:
+
+```
+Light: turn on requested
+Light: now on, brightness 100% (delivered in 2.3 s)
+Light: brightness 40% requested
+Light: now on, brightness 40% (delivered in 1.1 s)
+Light: turn off requested
+Light: now off (delivered in 0.9 s)
+Light: state changed outside HomeKit: off -> on, brightness 15%
+```
+
+Every change asked from HomeKit is logged when it arrives; if several are merged, each
+is still logged but only the one delivered is confirmed. A retry logs
+`command failed (reason), retrying (1 of 2)`, and failures and unreachable lights are
+logged as warnings. The periodic check logs at info only when the light differs from
+the remembered state (for example it was switched with the remote); an unchanged
+state, skipped checks and the check duration (`state check done in N ms`) appear only
+in debug mode (`-D`). Nothing is logged per poll.
+
 ## Development
 
 ```sh
